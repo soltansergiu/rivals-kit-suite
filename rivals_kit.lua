@@ -1,9 +1,9 @@
 -- RIVALS KIT :: control deck
--- Version v1.0.0
+-- Version v1.1.0
 -- Menu: RightShift  |  ESP boxes, aim assist, silent aim, click scanner
 -- Pure ScreenGui overlay + render kit boxes. No Drawing required.
 
-local VERSION = "v1.0.0"
+local VERSION = "v1.1.0"
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -64,9 +64,6 @@ local DEFAULTS = {
 
 	-- Aim assist
 	aim = false,
-	lock_aim = false,
-	fire_snap = false,
-	auto_fallback = true,
 	aim_key = "rmb",
 	aim_mode = "hold",
 	aim_fov = 140,
@@ -1462,6 +1459,175 @@ function ClickKit.click(entry)
 	return success, method
 end
 
+----------------------------------------------------------------------
+-- RedirectKit (Antigravity luau-vec-kit port, plain Lua)
+----------------------------------------------------------------------
+local RedirectKit = {}
+
+local MIN_TARGET_DIST = 0.05
+local MIN_SHOT_LEN = 0.5
+local MAX_SHOT_LEN = 600
+local SHORT_VEC_MAX = 1.5
+local STRICT_DOT = 0.55
+local LOOSE_DOT = 0.30
+local RK_EPSILON = 1e-6
+
+local function rkIsFinite(n)
+	return n == n and n ~= math.huge and n ~= -math.huge
+end
+
+local function rkIsFiniteVec(v)
+	return v ~= nil and rkIsFinite(v.X) and rkIsFinite(v.Y) and rkIsFinite(v.Z)
+end
+
+local function rkSlerpUnit(fromDir, toDir, alpha)
+	local dot = math.clamp(fromDir:Dot(toDir), -1, 1)
+	if dot > 0.9999 then
+		return fromDir:Lerp(toDir, alpha).Unit
+	end
+	if dot < -0.9999 then
+		local axis
+		if math.abs(fromDir.Y) < 0.9 then
+			axis = Vector3.new(0, 1, 0)
+		else
+			axis = Vector3.new(1, 0, 0)
+		end
+		local ortho = fromDir:Cross(axis).Unit
+		local angle = math.pi * alpha
+		return (fromDir * math.cos(angle) + ortho * math.sin(angle)).Unit
+	end
+	local theta = math.acos(dot)
+	local sinTheta = math.sin(theta)
+	return (fromDir * (math.sin((1 - alpha) * theta) / sinTheta) + toDir * (math.sin(alpha * theta) / sinTheta)).Unit
+end
+
+-- unit direction from origin toward target, or nil when closer than 0.05 studs
+function RedirectKit.unitToward(origin, target)
+	if not (rkIsFiniteVec(origin) and rkIsFiniteVec(target)) then
+		return nil
+	end
+	local delta = target - origin
+	local dist = delta.Magnitude
+	if dist < MIN_TARGET_DIST then
+		return nil
+	end
+	return delta / dist
+end
+
+-- true when vec is a unit/short direction or longer displacement vector in
+-- [0.5, 600] studs pointing near lookDir (0.55 strict, 0.30 loose)
+function RedirectKit.looksLikeShot(vec, lookDir, loose)
+	if not (rkIsFiniteVec(vec) and rkIsFiniteVec(lookDir)) then
+		return false
+	end
+	local lookMag = lookDir.Magnitude
+	local vecMag = vec.Magnitude
+	if lookMag < RK_EPSILON or vecMag < MIN_SHOT_LEN or vecMag > MAX_SHOT_LEN then
+		return false
+	end
+	local threshold = loose and LOOSE_DOT or STRICT_DOT
+	local dot = (vec / vecMag):Dot(lookDir / lookMag)
+	if vecMag <= SHORT_VEC_MAX then
+		return dot >= threshold
+	end
+	return dot >= threshold
+end
+
+-- blends originalDir toward targetPos only when the angular gap from actorLook
+-- is under maxAngleDeg; otherwise returns nil
+function RedirectKit.remapFraction(actorOrigin, actorLook, originalDir, targetPos, maxAngleDeg, blendWeight)
+	if not (
+		rkIsFiniteVec(actorOrigin)
+		and rkIsFiniteVec(actorLook)
+		and rkIsFiniteVec(originalDir)
+		and rkIsFiniteVec(targetPos)
+		and rkIsFinite(maxAngleDeg)
+		and maxAngleDeg > 0
+	) then
+		return nil
+	end
+	local lookMag = actorLook.Magnitude
+	local origMag = originalDir.Magnitude
+	local targetDir = RedirectKit.unitToward(actorOrigin, targetPos)
+	if lookMag < RK_EPSILON or origMag < RK_EPSILON or targetDir == nil then
+		return nil
+	end
+	local cosGap = math.clamp((actorLook / lookMag):Dot(targetDir), -1, 1)
+	local angleDeg = math.deg(math.acos(cosGap))
+	if angleDeg >= maxAngleDeg then
+		return nil
+	end
+	local alpha
+	if blendWeight ~= nil and rkIsFinite(blendWeight) then
+		alpha = math.clamp(blendWeight, 0, 1)
+	else
+		alpha = math.clamp(1 - (angleDeg / maxAngleDeg), 0, 1)
+	end
+	return rkSlerpUnit(originalDir / origMag, targetDir, alpha)
+end
+
+-- intersects ray (origin, dir) with horizontal plane y = planeY -> x, z, distance
+function RedirectKit.planeIntersect(origin, dir, planeY)
+	if not (rkIsFiniteVec(origin) and rkIsFiniteVec(dir) and rkIsFinite(planeY)) then
+		return nil, nil, nil
+	end
+	local mag = dir.Magnitude
+	if mag < RK_EPSILON then
+		return nil, nil, nil
+	end
+	local unitDir = dir / mag
+	if math.abs(unitDir.Y) < RK_EPSILON then
+		return nil, nil, nil
+	end
+	local dist = (planeY - origin.Y) / unitDir.Y
+	if dist < 0 or not rkIsFinite(dist) then
+		return nil, nil, nil
+	end
+	return origin.X + unitDir.X * dist, origin.Z + unitDir.Z * dist, dist
+end
+
+----------------------------------------------------------------------
+-- CamGuard (Antigravity luau-vec-kit port, plain Lua)
+----------------------------------------------------------------------
+local CamGuard = {}
+local CAM_EPS = 1e-4
+local camSnapshots = setmetatable({}, { __mode = "k" })
+
+function CamGuard.compare(a, b, epsilon)
+	local eps = CAM_EPS
+	if epsilon ~= nil then
+		eps = epsilon
+	end
+	if not rkIsFinite(eps) or eps < 0 then
+		return false
+	end
+	local posA, posB = a.Position, b.Position
+	local lookA, lookB = a.LookVector, b.LookVector
+	if not (rkIsFiniteVec(posA) and rkIsFiniteVec(posB) and rkIsFiniteVec(lookA) and rkIsFiniteVec(lookB)) then
+		return false
+	end
+	local posDelta = (posA - posB).Magnitude
+	local lookDelta = (lookA - lookB).Magnitude
+	return rkIsFinite(posDelta) and rkIsFinite(lookDelta) and posDelta <= eps and lookDelta <= eps
+end
+
+function CamGuard.snapshot(camera)
+	local cf = camera.CFrame
+	camSnapshots[camera] = cf
+	return cf
+end
+
+function CamGuard.getSnapshot(camera)
+	return camSnapshots[camera]
+end
+
+function CamGuard.unchanged(camera, epsilon)
+	local saved = camSnapshots[camera]
+	if saved == nil then
+		return false
+	end
+	return CamGuard.compare(camera.CFrame, saved, epsilon)
+end
 
 ----------------------------------------------------------------------
 -- Hitbox expander
@@ -1795,12 +1961,12 @@ local function aimedUnit(origin, tag)
 	if pos == nil then
 		return nil
 	end
-	local delta = pos - origin
-	if delta.Magnitude < 0.05 then
+	local unit = RedirectKit.unitToward(origin, pos)
+	if unit == nil then
 		return nil
 	end
 	noteRedirect(tag)
-	return delta.Unit
+	return unit
 end
 
 local SHOT_REMOTES = {
@@ -1824,17 +1990,19 @@ local function rewriteValue(value, ctx, depth)
 	if kind == "Vector3" then
 		local magnitude = value.Magnitude
 		local hitRadius = ctx.loose and 30 or 15
-		local dotFloor = ctx.loose and 0.3 or 0.55
-		local shortFloor = ctx.loose and 0.5 or 0.8
 		if ctx.mouseHit ~= nil and (value - ctx.mouseHit).Magnitude < hitRadius then
 			return silentState.targetPos, true
-		elseif magnitude > 0.5 and magnitude < 2 then
-			if (value / magnitude):Dot(ctx.look) > shortFloor then
-				return ctx.unit, true
-			end
-		elseif magnitude >= 2 and magnitude <= 600 then
-			if (value / magnitude):Dot(ctx.look) > dotFloor then
+		elseif magnitude > 0.5 and magnitude <= 600 then
+			if RedirectKit.looksLikeShot(value, ctx.look, ctx.loose) then
 				return ctx.unit * magnitude, true
+			end
+			local remapped = nil
+			-- never remap a vector that sits on the camera position (origin arg)
+			if (value - ctx.origin).Magnitude >= 0.5 then
+				remapped = RedirectKit.remapFraction(ctx.origin, ctx.look, value, silentState.targetPos, ctx.loose and 110 or 84, 1)
+			end
+			if remapped ~= nil then
+				return remapped * magnitude, true
 			end
 		end
 	elseif kind == "Ray" then
@@ -1920,6 +2088,7 @@ local function rewriteShotArgs(tag, loose, ...)
 	local ctx = {
 		unit = unit,
 		look = cam.CFrame.LookVector,
+		origin = origin,
 		mouseHit = mouseHit,
 		mouseTarget = mouseTarget,
 		loose = loose == true,
@@ -1939,21 +2108,65 @@ local function rewriteShotArgs(tag, loose, ...)
 	return args
 end
 
+-- Resolve executor primitives from the global env or getgenv(), so executors
+-- that only publish them on the shared table still get picked up.
+local function execGlobal(name)
+	local direct = nil
+	if name == "hookmetamethod" then
+		direct = hookmetamethod
+	elseif name == "getrawmetatable" then
+		direct = getrawmetatable
+	elseif name == "setreadonly" then
+		direct = setreadonly
+	elseif name == "getnamecallmethod" then
+		direct = getnamecallmethod
+	elseif name == "newcclosure" then
+		direct = newcclosure
+	elseif name == "checkcaller" then
+		direct = checkcaller
+	elseif name == "mousemoverel" then
+		direct = mousemoverel
+	elseif name == "mouse1click" then
+		direct = mouse1click
+	elseif name == "identifyexecutor" then
+		direct = identifyexecutor
+	elseif name == "hookfunction" then
+		direct = hookfunction
+	end
+	if type(direct) == "function" then
+		return direct
+	end
+	local ok, genv = pcall(function()
+		return getgenv()
+	end)
+	if ok and type(genv) == "table" and type(genv[name]) == "function" then
+		return genv[name]
+	end
+	return nil
+end
+
+local hookMM = execGlobal("hookmetamethod")
+local getRaw = execGlobal("getrawmetatable")
+local setRO = execGlobal("setreadonly")
+local getNC = execGlobal("getnamecallmethod")
+local makeCClosure = execGlobal("newcclosure")
+local checkCallerFn = execGlobal("checkcaller")
+
 -- Only rewrite calls that originate inside the game. Without this guard our
 -- own reads come back through the hook and feed on themselves.
-local hasCheckCaller = type(checkcaller) == "function"
+local hasCheckCaller = checkCallerFn ~= nil
 
 local function fromGame()
 	if not hasCheckCaller then
 		return true
 	end
-	local ok, result = pcall(checkcaller)
+	local ok, result = pcall(checkCallerFn)
 	return ok and result == false
 end
 
 local function closure(fn)
-	if type(newcclosure) == "function" then
-		local ok, wrapped = pcall(newcclosure, fn)
+	if makeCClosure ~= nil then
+		local ok, wrapped = pcall(makeCClosure, fn)
 		if ok and type(wrapped) == "function" then
 			return wrapped
 		end
@@ -1991,23 +2204,29 @@ local function installSilentHooks()
 		return nil
 	end
 
+	-- Returns handled, result. "handled" must be explicit because the original
+	-- method often returns nil (FireServer does): a nil result is still final,
+	-- otherwise the wrapper would fall through and fire the original args too.
 	local namecallHook = function(self, ...)
 		if not fromGame() then
-			return nil
+			return false
 		end
 		if not silentState.active then
-			return nil
+			return false
 		end
-		local method = getnamecallmethod and getnamecallmethod() or nil
+		local method = nil
+		if getNC ~= nil then
+			method = getNC()
+		end
 		local cam = Workspace.CurrentCamera
 		if method == nil or cam == nil then
-			return nil
+			return false
 		end
 
 		if method == "ScreenPointToRay" or method == "ViewportPointToRay" then
 			local unit = aimedUnit(cam.CFrame.Position, method)
 			if unit then
-				return Ray.new(cam.CFrame.Position, unit)
+				return true, Ray.new(cam.CFrame.Position, unit)
 			end
 		elseif method == "Raycast" then
 			local origin, direction, params = ...
@@ -2019,7 +2238,7 @@ local function installSilentHooks()
 					if fromCam or (direction / len):Dot(look) > 0.5 then
 						local unit = aimedUnit(origin, "Raycast")
 						if unit then
-							return oldNamecallRef(self, origin, unit * len, params)
+							return true, oldNamecallRef(self, origin, unit * len, params)
 						end
 					end
 				end
@@ -2031,7 +2250,7 @@ local function installSilentHooks()
 				if (ray.Origin - cam.CFrame.Position).Magnitude < 8 and ray.Direction.Unit:Dot(look) > 0.5 then
 					local unit = aimedUnit(ray.Origin, method)
 					if unit then
-						return oldNamecallRef(self, Ray.new(ray.Origin, unit * ray.Direction.Magnitude), select(2, ...))
+						return true, oldNamecallRef(self, Ray.new(ray.Origin, unit * ray.Direction.Magnitude), select(2, ...))
 					end
 				end
 			end
@@ -2046,44 +2265,44 @@ local function installSilentHooks()
 						loggedRemotes[self] = true
 						log("hit", "shot remote: " .. tostring(self.Name))
 					end
-					return oldNamecallRef(self, table.unpack(rewritten, 1, rewritten.n))
+					return true, oldNamecallRef(self, table.unpack(rewritten, 1, rewritten.n))
 				end
 			end
 		end
 
-		return nil
+		return false
 	end
 
-	if type(hookmetamethod) == "function" then
-		oldIndexRef = hookmetamethod(game, "__index", closure(function(self, key)
+	if hookMM ~= nil then
+		oldIndexRef = hookMM(game, "__index", closure(function(self, key)
 			local result = indexHook(self, key)
 			if result ~= nil then
 				return result
 			end
 			return oldIndexRef(self, key)
 		end))
-		oldNamecallRef = hookmetamethod(game, "__namecall", closure(function(self, ...)
-			local result = namecallHook(self, ...)
-			if result ~= nil then
+		oldNamecallRef = hookMM(game, "__namecall", closure(function(self, ...)
+			local handled, result = namecallHook(self, ...)
+			if handled then
 				return result
 			end
 			return oldNamecallRef(self, ...)
 		end))
 		silentState.ready = true
-		silentState.namecallOk = type(getnamecallmethod) == "function"
+		silentState.namecallOk = getNC ~= nil
 		log("ok", "hooks installed via hookmetamethod")
 		return true
 	end
 
 	local mt = nil
-	if type(getrawmetatable) == "function" then
-		local ok, result = pcall(getrawmetatable, game)
+	if getRaw ~= nil then
+		local ok, result = pcall(getRaw, game)
 		if ok then
 			mt = result
 		end
 	end
 
-	if mt and type(setreadonly) == "function" and type(getnamecallmethod) == "function" then
+	if mt and setRO ~= nil and getNC ~= nil then
 		local oldIndex = mt.__index
 		local oldNamecall = mt.__namecall
 		if oldIndex == nil and oldNamecall == nil then
@@ -2097,7 +2316,7 @@ local function installSilentHooks()
 			return oldNamecall(...)
 		end
 		local ok = pcall(function()
-			setreadonly(mt, false)
+			setRO(mt, false)
 			mt.__index = closure(function(self, key)
 				local result = indexHook(self, key)
 				if result ~= nil then
@@ -2106,13 +2325,13 @@ local function installSilentHooks()
 				return oldIndex(self, key)
 			end)
 			mt.__namecall = closure(function(self, ...)
-				local result = namecallHook(self, ...)
-				if result ~= nil then
+				local handled, result = namecallHook(self, ...)
+				if handled then
 					return result
 				end
 				return oldNamecall(self, ...)
 			end)
-			setreadonly(mt, true)
+			setRO(mt, true)
 		end)
 		if ok then
 			silentState.ready = true
@@ -2129,14 +2348,17 @@ end
 pcall(installSilentHooks)
 
 -- executor primitives that work without metamethod hooks
-local canMoveMouse = type(mousemoverel) == "function"
-local canClick = type(mouse1click) == "function"
+local moveMouseFn = execGlobal("mousemoverel")
+local clickMouseFn = execGlobal("mouse1click")
+local canMoveMouse = moveMouseFn ~= nil
+local canClick = clickMouseFn ~= nil
 
 do
 	local executor = "unknown"
+	local identifyFn = execGlobal("identifyexecutor")
 	pcall(function()
-		if type(identifyexecutor) == "function" then
-			executor = identifyexecutor()
+		if identifyFn ~= nil then
+			executor = identifyFn()
 		end
 	end)
 	log("info", string.format("executor %s  mouse-move %s  click %s",
@@ -2187,11 +2409,7 @@ else
 end
 
 if not silentState.ready then
-	if truthy(cfg.auto_fallback) then
-		log("warn", "no hooks - camera fallback ARMED, aim will follow the target")
-	else
-		log("warn", "no hooks and fallback off - silent aim will do nothing")
-	end
+	log("warn", "no hooks - silent aim idle, camera stays untouched")
 	log("warn", "swap to an executor with metamethod hooks for silent aim")
 end
 
@@ -2255,70 +2473,9 @@ end
 local aimLock = { part = nil, untilTime = 0 }
 local aimPrevDown = false
 
--- hard lock: camera stays on the enemy head every frame, so any shot follows it
-local function lockAim(camera)
-	if not truthy(cfg.lock_aim) or not truthy(cfg.silent) then
-		return false
-	end
-
-	local target = silentState.targetPos
-	if target == nil then
-		return false
-	end
-
-	local origin = camera.CFrame.Position
-	if (target - origin).Magnitude < 0.5 then
-		return false
-	end
-
-	camera.CFrame = CFrame.lookAt(origin, target)
-	return true
-end
-
--- snap the camera onto the target on the fire frame
-local function fireSnap(camera)
-	if not truthy(cfg.fire_snap) or not truthy(cfg.silent) then
-		return false
-	end
-	if not UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) then
-		return false
-	end
-
-	local target = silentState.targetPos
-	if target == nil then
-		return false
-	end
-
-	local origin = camera.CFrame.Position
-	if (target - origin).Magnitude < 0.5 then
-		return false
-	end
-
-	camera.CFrame = CFrame.lookAt(origin, target)
-	return true
-end
-
 local function updateAim(camera, center, dt)
-	if lockAim(camera) then
-		return
-	end
-
-	if fireSnap(camera) then
-		return
-	end
-
-	-- Fallback path: no hooks means no silent redirect, so the camera is the lever.
-	if truthy(cfg.silent) and not silentState.ready and truthy(cfg.auto_fallback) then
-		local target = silentState.targetPos
-		if target ~= nil then
-			local origin = camera.CFrame.Position
-			if (target - origin).Magnitude > 0.5 then
-				camera.CFrame = CFrame.lookAt(origin, target)
-				return
-			end
-		end
-	end
-
+	-- The silent path never writes the camera. Only the opt-in aim-assist
+	-- block below eases it, and only while the aim key is held/toggled.
 	local localHumanoid = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
 	if not truthy(cfg.aim) or (localHumanoid and localHumanoid.Health <= 0) then
 		aimToggle = false
@@ -2434,7 +2591,7 @@ local function runInputAssist(camera, center)
 		local stepX = dx * ease
 		local stepY = dy * ease
 		pcall(function()
-			mousemoverel(math.floor(stepX), math.floor(stepY))
+			moveMouseFn(math.floor(stepX), math.floor(stepY))
 		end)
 	end
 
@@ -2447,7 +2604,7 @@ local function runInputAssist(camera, center)
 			and not UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) then
 			lastClick = now
 			pcall(function()
-				mouse1click()
+				clickMouseFn()
 			end)
 			log("hit", string.format("triggerbot click (%.0f px)", distance))
 		end
@@ -2741,9 +2898,6 @@ UiKit.createBuilder(pages.visuals)
 UiKit.createBuilder(pages.aim)
 	.section("Aim assist")
 	.toggle("aim", "Aim assist", "Ease the camera onto the nearest target")
-	.toggle("lock_aim", "Hard lock", "Camera stays on the silent target every frame")
-	.toggle("fire_snap", "Fire snap", "Snap camera on the fire frame")
-	.toggle("auto_fallback", "Camera fallback", "Use camera when executor blocks hooks")
 	.dropdown("aim_key", "Aim key", { "rmb", "lmb", "e", "q", "shift", "caps" }, "Hold or toggle button")
 	.dropdown("aim_mode", "Aim mode", { "hold", "toggle" }, "How the aim key engages")
 	.slider("aim_fov", "Aim FOV", 20, 400, 5, "Pixel radius for aim target search")
@@ -2931,6 +3085,8 @@ local function catchProjectiles(camera)
 	end
 end
 
+local camState = { fixed = true, changedFrames = 0 }
+
 RunService:BindToRenderStep("RivalsKitCamera", Enum.RenderPriority.Camera.Value + 1, function(dt)
 	local camera = Workspace.CurrentCamera
 	if camera == nil then
@@ -2939,10 +3095,15 @@ RunService:BindToRenderStep("RivalsKitCamera", Enum.RenderPriority.Camera.Value 
 	local stepDt = tonumber(dt) or (1 / 60)
 	local viewport = camera.ViewportSize
 	local center = Vector2.new(viewport.X / 2, viewport.Y / 2)
+	CamGuard.snapshot(camera)
 	updateSilent(camera, center)
 	updateAim(camera, center, stepDt)
 	pcall(runInputAssist, camera, center)
 	pcall(catchProjectiles, camera)
+	camState.fixed = CamGuard.unchanged(camera, 1e-4)
+	if not camState.fixed then
+		camState.changedFrames = camState.changedFrames + 1
+	end
 end)
 
 renderConn = RunService.RenderStepped:Connect(function(dt)
@@ -2997,12 +3158,13 @@ renderConn = RunService.RenderStepped:Connect(function(dt)
 	-- HUD labels
 	if truthy(cfg.watermark) then
 		watermarkLabel.Text = string.format(
-			"RIVALS KIT %s  |  esp:%s  aim:%s  silent:%s  hooks:%s",
+			"RIVALS KIT %s  |  esp:%s  aim:%s  silent:%s  hooks:%s  cam:%s",
 			VERSION,
 			truthy(cfg.esp) and "on" or "off",
 			truthy(cfg.aim) and "on" or "off",
 			truthy(cfg.silent) and "on" or "off",
-			silentState.ready and "READY" or "BLOCKED"
+			silentState.ready and "READY" or "BLOCKED",
+			camState.fixed and "fixed" or "moved"
 		)
 		watermarkLabel.Visible = true
 	else
@@ -3012,15 +3174,17 @@ renderConn = RunService.RenderStepped:Connect(function(dt)
 	if truthy(cfg.stats) then
 		local targetText = silentState.active and "LOCKED" or "none"
 		statusLabel.Text = string.format(
-			"index:%s  namecall:%s  silent:%s  target:%s\nredirects:%d  last:%s  rigs:%d  clicks:%d",
+			"index:%s  namecall:%s  silent:%s  target:%s  cam:%s\nredirects:%d  last:%s  rigs:%d  clicks:%d  cam-moves:%d",
 			silentState.ready and "READY" or "BLOCKED",
 			silentState.namecallOk and "READY" or "BLOCKED",
 			truthy(cfg.silent) and "on" or "off",
 			targetText,
+			camState.fixed and "fixed" or "moved",
 			silentState.hits,
 			silentState.lastEvent ~= "" and silentState.lastEvent or "-",
 			#npcCache,
-			clickCount
+			clickCount,
+			camState.changedFrames
 		)
 		statusLabel.Color = silentState.ready and Color3.fromRGB(150, 200, 175) or Color3.fromRGB(255, 140, 120)
 		statusLabel.Visible = true
