@@ -1,9 +1,9 @@
 -- RIVALS KIT :: control deck
--- Version v1.1.0
+-- Version v1.1.1
 -- Menu: RightShift  |  ESP boxes, aim assist, silent aim, click scanner
 -- Pure ScreenGui overlay + render kit boxes. No Drawing required.
 
-local VERSION = "v1.1.0"
+local VERSION = "v1.1.1"
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -1634,6 +1634,9 @@ end
 ----------------------------------------------------------------------
 local hitboxes = {}
 
+-- Set while our own script thread talks to hooked APIs (namecall wrapper pass-through).
+local scriptBypass = false
+
 local function clearHitbox(model)
 	local part = hitboxes[model]
 	if part ~= nil then
@@ -1726,7 +1729,15 @@ local function canSee(targetPart)
 		table.insert(ignore, targetPart.Parent)
 	end
 	params.FilterDescendantsInstances = ignore
-	local result = Workspace:Raycast(camera.CFrame.Position, targetPart.Position - camera.CFrame.Position, params)
+	local result = nil
+	scriptBypass = true
+	local ok = pcall(function()
+		result = Workspace:Raycast(camera.CFrame.Position, targetPart.Position - camera.CFrame.Position, params)
+	end)
+	scriptBypass = false
+	if not ok then
+		return false
+	end
 	return result == nil
 end
 
@@ -1912,6 +1923,8 @@ end
 ----------------------------------------------------------------------
 -- Silent aim (mouse + namecall hooks)
 ----------------------------------------------------------------------
+-- Fields marked (cache) are refreshed once per frame on the script thread.
+-- Hooks only read these plain values, so no Roblox API runs inside __index/__namecall.
 local silentState = {
 	ready = false,
 	namecallOk = false,
@@ -1919,6 +1932,13 @@ local silentState = {
 	hits = 0,
 	targetPos = nil,
 	targetPart = nil,
+	targetCFrame = nil, -- (cache) CFrame.new(targetPos)
+	camPos = nil, -- (cache) camera position
+	look = nil, -- (cache) camera LookVector
+	unit = nil, -- (cache) unit vector camPos -> targetPos
+	mouseHitPos = nil, -- (cache) real mouse.Hit position
+	mouseTarget = nil, -- (cache) real mouse.Target
+	lmbDown = false, -- (cache) MouseButton1 held
 	lastEvent = "",
 	events = {},
 }
@@ -1928,6 +1948,10 @@ local oldNamecallRef = nil
 local loggedRemotes = {}
 local tracerUntil = 0
 local lastTargetName = ""
+local lastLoggedHits = 0
+local lastTracerHits = 0
+local mouseBypass = false
+local pendingRemoteName = nil
 
 local function pushEvent(tag)
 	if tag == nil then
@@ -1941,18 +1965,45 @@ local function pushEvent(tag)
 	end
 end
 
+-- Hook-safe: counters only. Logging, LMB polling and tracer timing run on the
+-- script thread in flushSilentEvents(), never inside a metamethod.
 local function noteRedirect(tag)
 	silentState.hits = silentState.hits + 1
 	pushEvent(tag)
-	if silentState.hits <= 3 or silentState.hits % 10 == 0 then
-		log("hit", string.format("%s  redirect #%d", tag, silentState.hits))
+end
+
+-- Called from updateSilent on the script thread after hooks may have bumped hits.
+local function flushSilentEvents()
+	local hits = silentState.hits
+	if hits == lastLoggedHits then
+		return
 	end
-	local shooting = false
-	pcall(function()
-		shooting = UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1)
-	end)
-	if shooting then
+	if pendingRemoteName ~= nil then
+		log("hit", "shot remote: " .. pendingRemoteName)
+		pendingRemoteName = nil
+	end
+	lastLoggedHits = hits
+	if hits <= 3 or hits % 10 == 0 then
+		log("hit", string.format("%s  redirect #%d", silentState.lastEvent, hits))
+	end
+	if hits ~= lastTracerHits and silentState.lmbDown then
+		lastTracerHits = hits
 		tracerUntil = os.clock() + 0.12
+	end
+end
+
+-- Script-thread read of the real Mouse fields with the index hook bypassed.
+local function refreshMouseCache()
+	mouseBypass = true
+	local ok = pcall(function()
+		local hit = mouse.Hit
+		silentState.mouseHitPos = hit ~= nil and hit.Position or nil
+		silentState.mouseTarget = mouse.Target
+	end)
+	mouseBypass = false
+	if not ok then
+		silentState.mouseHitPos = nil
+		silentState.mouseTarget = nil
 	end
 end
 
@@ -2017,21 +2068,22 @@ local function rewriteValue(value, ctx, depth)
 			end
 			if ctx.loose then
 				local targetModel = targetPart.Parent
-				if value:IsA("Humanoid") then
-					local aimedHumanoid = targetModel and targetModel:FindFirstChildOfClass("Humanoid")
+				-- dot-calls only: indexing is safe in a hook, a nested :namecall is not
+				if value.IsA(value, "Humanoid") then
+					local aimedHumanoid = targetModel and targetModel.FindFirstChildOfClass(targetModel, "Humanoid")
 					if aimedHumanoid ~= nil and value ~= aimedHumanoid then
 						return aimedHumanoid, true
 					end
-				elseif value:IsA("Model") then
+				elseif value.IsA(value, "Model") then
 					if targetModel ~= nil and value ~= targetModel then
 						return targetModel, true
 					end
-				elseif value:IsA("Player") then
-					local aimedPlayer = targetModel and Players:GetPlayerFromCharacter(targetModel)
+				elseif value.IsA(value, "Player") then
+					local aimedPlayer = targetModel and Players.GetPlayerFromCharacter(Players, targetModel)
 					if aimedPlayer ~= nil and value ~= aimedPlayer then
 						return aimedPlayer, true
 					end
-				elseif value:IsA("BasePart") then
+				elseif value.IsA(value, "BasePart") then
 					local owner = value.Parent
 					if owner ~= nil and owner ~= targetModel and value ~= targetPart then
 						return targetPart, true
@@ -2062,35 +2114,24 @@ end
 
 local function rewriteShotArgs(tag, loose, ...)
 	local args = table.pack(...)
-	local cam = Workspace.CurrentCamera
-	if cam == nil or silentState.targetPos == nil then
+	-- cached on the script thread; no Mouse / camera reads inside the hook
+	local origin = silentState.camPos
+	local look = silentState.look
+	if origin == nil or look == nil or silentState.targetPos == nil then
 		return nil
 	end
 
-	local origin = cam.CFrame.Position
 	local unit = aimedUnit(origin, tag)
 	if unit == nil then
 		return nil
 	end
 
-	local mouseHit = nil
-	local mouseTarget = nil
-	pcall(function()
-		if oldIndexRef ~= nil then
-			mouseHit = oldIndexRef(mouse, "Hit").Position
-			mouseTarget = oldIndexRef(mouse, "Target")
-		else
-			mouseHit = mouse.Hit.Position
-			mouseTarget = mouse.Target
-		end
-	end)
-
 	local ctx = {
 		unit = unit,
-		look = cam.CFrame.LookVector,
+		look = look,
 		origin = origin,
-		mouseHit = mouseHit,
-		mouseTarget = mouseTarget,
+		mouseHit = silentState.mouseHitPos,
+		mouseTarget = silentState.mouseTarget,
 		loose = loose == true,
 	}
 	local changedAny = false
@@ -2156,12 +2197,12 @@ local checkCallerFn = execGlobal("checkcaller")
 -- own reads come back through the hook and feed on themselves.
 local hasCheckCaller = checkCallerFn ~= nil
 
-local function fromGame()
+local function callerIsScript()
 	if not hasCheckCaller then
-		return true
+		return false
 	end
 	local ok, result = pcall(checkCallerFn)
-	return ok and result == false
+	return ok and result == true
 end
 
 local function closure(fn)
@@ -2174,124 +2215,164 @@ local function closure(fn)
 	return fn
 end
 
-local function installSilentHooks()
-	local indexHook = function(self, key)
-		if not fromGame() then
-			return nil
-		end
-		if silentState.active and self == mouse and silentState.targetPos then
-			if key == "Hit" then
-				noteRedirect("mouse.Hit")
-				return CFrame.new(silentState.targetPos)
-			elseif key == "Target" then
-				noteRedirect("mouse.Target")
-				return silentState.targetPart
-			elseif key == "UnitRay" then
-				local cam = Workspace.CurrentCamera
-				if cam then
-					local unit = aimedUnit(cam.CFrame.Position, "mouse.UnitRay")
-					if unit then
-						return Ray.new(cam.CFrame.Position, unit)
-					end
-				end
-			elseif key == "Origin" then
-				local cam = Workspace.CurrentCamera
-				if cam then
-					return cam.CFrame.Position
-				end
-			end
-		end
-		return nil
-	end
-
-	-- Returns handled, result. "handled" must be explicit because the original
-	-- method often returns nil (FireServer does): a nil result is still final,
-	-- otherwise the wrapper would fall through and fire the original args too.
-	local namecallHook = function(self, ...)
-		if not fromGame() then
-			return false
-		end
-		if not silentState.active then
-			return false
-		end
-		local method = nil
-		if getNC ~= nil then
-			method = getNC()
-		end
-		local cam = Workspace.CurrentCamera
-		if method == nil or cam == nil then
-			return false
-		end
-
-		if method == "ScreenPointToRay" or method == "ViewportPointToRay" then
-			local unit = aimedUnit(cam.CFrame.Position, method)
-			if unit then
-				return true, Ray.new(cam.CFrame.Position, unit)
-			end
-		elseif method == "Raycast" then
-			local origin, direction, params = ...
-			if typeof(origin) == "Vector3" and typeof(direction) == "Vector3" then
-				local len = direction.Magnitude
-				if len > 0.1 then
-					local look = cam.CFrame.LookVector
-					local fromCam = (origin - cam.CFrame.Position).Magnitude < 8
-					if fromCam or (direction / len):Dot(look) > 0.5 then
-						local unit = aimedUnit(origin, "Raycast")
-						if unit then
-							return true, oldNamecallRef(self, origin, unit * len, params)
-						end
-					end
-				end
-			end
-		elseif method == "FindPartOnRay" or method == "FindPartOnRayWithIgnoreList" or method == "FindPartOnRayWithWhitelist" then
-			local ray = ...
-			if typeof(ray) == "Ray" then
-				local look = cam.CFrame.LookVector
-				if (ray.Origin - cam.CFrame.Position).Magnitude < 8 and ray.Direction.Unit:Dot(look) > 0.5 then
-					local unit = aimedUnit(ray.Origin, method)
-					if unit then
-						return true, oldNamecallRef(self, Ray.new(ray.Origin, unit * ray.Direction.Magnitude), select(2, ...))
-					end
-				end
-			end
-		elseif method == "FireServer" or method == "InvokeServer" then
-			-- only bend shots while the trigger is down, so other remotes stay untouched
-			local shooting = UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1)
-			if shooting then
-				local loose = SHOT_REMOTES[self.Name] == true
-				local rewritten = rewriteShotArgs("remote:" .. self.Name, loose, ...)
-				if rewritten ~= nil then
-					if not loggedRemotes[self] then
-						loggedRemotes[self] = true
-						log("hit", "shot remote: " .. tostring(self.Name))
-					end
-					return true, oldNamecallRef(self, table.unpack(rewritten, 1, rewritten.n))
-				end
-			end
-		end
-
+-- Hook body: reads cached values only, returns handled, result.
+local function indexHook(self, key)
+	if not silentState.active then
 		return false
 	end
+	if key == "Hit" then
+		if silentState.targetCFrame ~= nil then
+			noteRedirect("mouse.Hit")
+			return true, silentState.targetCFrame
+		end
+	elseif key == "Target" then
+		noteRedirect("mouse.Target")
+		return true, silentState.targetPart
+	elseif key == "UnitRay" then
+		if silentState.camPos ~= nil and silentState.unit ~= nil then
+			noteRedirect("mouse.UnitRay")
+			return true, Ray.new(silentState.camPos, silentState.unit)
+		end
+	elseif key == "Origin" then
+		if silentState.camPos ~= nil then
+			return true, silentState.camPos
+		end
+	end
+	return false
+end
 
+-- Returns handled, result. "handled" must be explicit because the original
+-- method often returns nil (FireServer does): a nil result is still final,
+-- otherwise the wrapper would fall through and fire the original args too.
+local function namecallHook(self, ...)
+	if not silentState.active then
+		return false
+	end
+	local method = nil
+	if getNC ~= nil then
+		method = getNC()
+	end
+	if method == nil then
+		return false
+	end
+	local camPos = silentState.camPos
+	local look = silentState.look
+
+	if method == "ScreenPointToRay" or method == "ViewportPointToRay" then
+		if camPos ~= nil and silentState.unit ~= nil then
+			noteRedirect(method)
+			return true, Ray.new(camPos, silentState.unit)
+		end
+	elseif method == "Raycast" then
+		local origin, direction, params = ...
+		if typeof(origin) == "Vector3" and typeof(direction) == "Vector3" and camPos ~= nil and look ~= nil then
+			local len = direction.Magnitude
+			if len > 0.1 then
+				-- Rivals casts from the gun muzzle, so "starts near the camera" gets
+				-- a generous radius; otherwise accept anything aimed near our look.
+				local fromCam = (origin - camPos).Magnitude < 16
+				if fromCam or (direction / len):Dot(look) > 0.35 then
+					local unit = aimedUnit(origin, "Raycast")
+					if unit ~= nil then
+						return true, oldNamecallRef(self, origin, unit * len, params)
+					end
+				end
+			end
+		end
+	elseif method == "FindPartOnRay" or method == "FindPartOnRayWithIgnoreList" or method == "FindPartOnRayWithWhitelist" then
+		local ray = ...
+		if typeof(ray) == "Ray" and camPos ~= nil and look ~= nil then
+			local len = ray.Direction.Magnitude
+			if len > 0.1 and (ray.Origin - camPos).Magnitude < 16 and (ray.Direction / len):Dot(look) > 0.35 then
+				local unit = aimedUnit(ray.Origin, method)
+				if unit ~= nil then
+					return true, oldNamecallRef(self, Ray.new(ray.Origin, unit * len), select(2, ...))
+				end
+			end
+		end
+	elseif method == "FireServer" or method == "InvokeServer" then
+		-- cached trigger state from the script thread; no polling in a hook
+		if silentState.lmbDown then
+			local okName, remoteName = pcall(function()
+				return self.Name
+			end)
+			if not okName then
+				remoteName = "?"
+			end
+			local loose = SHOT_REMOTES[remoteName] == true
+			local rewritten = rewriteShotArgs("remote:" .. tostring(remoteName), loose, ...)
+			if rewritten ~= nil then
+				if not loggedRemotes[self] then
+					loggedRemotes[self] = true
+					pendingRemoteName = tostring(remoteName)
+				end
+				return true, oldNamecallRef(self, table.unpack(rewritten, 1, rewritten.n))
+			end
+		end
+	end
+
+	return false
+end
+
+-- Lean wrappers: everything that is not a live mouse read (index) or a live
+-- redirect (namecall) passes straight through to the executor's original.
+local function indexWrapper(self, key)
+	if self == mouse and not mouseBypass and silentState.active and silentState.targetPos ~= nil
+		and not callerIsScript() and oldIndexRef ~= nil then
+		local ok, handled, result = pcall(indexHook, self, key)
+		if ok and handled then
+			return result
+		end
+	end
+	if oldIndexRef == nil then
+		return nil
+	end
+	return oldIndexRef(self, key)
+end
+
+local function namecallWrapper(self, ...)
+	if silentState.active and not scriptBypass and oldNamecallRef ~= nil and not callerIsScript() then
+		local ok, handled, result = pcall(namecallHook, self, ...)
+		if ok and handled then
+			return result
+		end
+	end
+	if oldNamecallRef == nil then
+		return nil
+	end
+	return oldNamecallRef(self, ...)
+end
+
+local function installOne(mm, method, wrapper)
+	local ok, old = pcall(mm, game, method, closure(wrapper))
+	if ok and old ~= nil then
+		return old, true
+	end
+	return nil, ok
+end
+
+local function installSilentHooks()
 	if hookMM ~= nil then
-		oldIndexRef = hookMM(game, "__index", closure(function(self, key)
-			local result = indexHook(self, key)
-			if result ~= nil then
-				return result
+		local idxOld, idxOk = installOne(hookMM, "__index", indexWrapper)
+		if idxOk then
+			oldIndexRef = idxOld
+		end
+		local ncOld, ncOk = installOne(hookMM, "__namecall", namecallWrapper)
+		if ncOk then
+			oldNamecallRef = ncOld
+		end
+		if idxOk or ncOk then
+			-- a hook that lost its original would break every game call, so only
+			-- report ready when both originals came back callable
+			silentState.ready = idxOk and ncOk and oldIndexRef ~= nil and oldNamecallRef ~= nil
+			silentState.namecallOk = ncOk and oldNamecallRef ~= nil and getNC ~= nil
+			if silentState.ready then
+				log("ok", "hooks installed via hookmetamethod")
+			else
+				log("warn", "hookmetamethod returned no original; hooks left idle")
 			end
-			return oldIndexRef(self, key)
-		end))
-		oldNamecallRef = hookMM(game, "__namecall", closure(function(self, ...)
-			local handled, result = namecallHook(self, ...)
-			if handled then
-				return result
-			end
-			return oldNamecallRef(self, ...)
-		end))
-		silentState.ready = true
-		silentState.namecallOk = getNC ~= nil
-		log("ok", "hooks installed via hookmetamethod")
-		return true
+			return silentState.ready
+		end
 	end
 
 	local mt = nil
@@ -2317,20 +2398,8 @@ local function installSilentHooks()
 		end
 		local ok = pcall(function()
 			setRO(mt, false)
-			mt.__index = closure(function(self, key)
-				local result = indexHook(self, key)
-				if result ~= nil then
-					return result
-				end
-				return oldIndex(self, key)
-			end)
-			mt.__namecall = closure(function(self, ...)
-				local handled, result = namecallHook(self, ...)
-				if handled then
-					return result
-				end
-				return oldNamecall(self, ...)
-			end)
+			mt.__index = closure(indexWrapper)
+			mt.__namecall = closure(namecallWrapper)
 			setRO(mt, true)
 		end)
 		if ok then
@@ -2417,6 +2486,13 @@ local function updateSilent(camera, center)
 	silentState.active = false
 	silentState.targetPos = nil
 	silentState.targetPart = nil
+	silentState.targetCFrame = nil
+	silentState.unit = nil
+
+	local okBtn, down = pcall(function()
+		return UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1)
+	end)
+	silentState.lmbDown = okBtn and down == true
 
 	if not truthy(cfg.hitbox) and next(hitboxes) ~= nil then
 		for model in pairs(hitboxes) do
@@ -2425,11 +2501,13 @@ local function updateSilent(camera, center)
 	end
 
 	if not truthy(cfg.silent) then
+		flushSilentEvents()
 		return
 	end
 
 	local localHumanoid = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
 	if localHumanoid and localHumanoid.Health <= 0 then
+		flushSilentEvents()
 		return
 	end
 
@@ -2438,12 +2516,14 @@ local function updateSilent(camera, center)
 		active = aimInputDown()
 	end
 	if not active then
+		flushSilentEvents()
 		return
 	end
 
 	local head = pickSilent(camera, center)
 	if head == nil then
 		lastTargetName = ""
+		flushSilentEvents()
 		return
 	end
 
@@ -2460,10 +2540,23 @@ local function updateSilent(camera, center)
 		target = target + velocity * prediction
 	end
 
+	-- everything the hook layer needs is cached here, on the script thread
+	local camPos = camera.CFrame.Position
+	local unit = RedirectKit.unitToward(camPos, target)
+	if unit == nil then
+		flushSilentEvents()
+		return
+	end
+	silentState.camPos = camPos
+	silentState.look = camera.CFrame.LookVector
+	silentState.unit = unit
 	silentState.targetPos = target
 	silentState.targetPart = head
+	silentState.targetCFrame = CFrame.new(target)
 	silentState.active = true
 
+	refreshMouseCache()
+	flushSilentEvents()
 	applyHitbox(head)
 end
 
@@ -2483,11 +2576,8 @@ local function updateAim(camera, center, dt)
 		return
 	end
 
-	-- only defer to silent aim when it can actually deliver
-	if silentState.active and silentState.ready then
-		return
-	end
-
+	-- Runs on its own key regardless of silent aim. Silent aim only bends shots
+	-- and never writes the camera, so the two do not step on each other.
 	local active
 	if cfg.aim_mode == "toggle" then
 		local down = aimInputDown()
@@ -2546,8 +2636,8 @@ local function updateAim(camera, center, dt)
 
 	-- if the player is actively moving the mouse, ease off so aim never fights input
 	local mouseDelta = UserInputService:GetMouseDelta()
-	if mouseDelta.Magnitude > 3 then
-		ease = ease * 0.45
+	if mouseDelta.Magnitude > 6 then
+		ease = ease * 0.55
 	end
 
 	local maxStep = math.rad(tonumber(cfg.aim_maxspeed) or 540) * dt
@@ -3097,13 +3187,14 @@ RunService:BindToRenderStep("RivalsKitCamera", Enum.RenderPriority.Camera.Value 
 	local center = Vector2.new(viewport.X / 2, viewport.Y / 2)
 	CamGuard.snapshot(camera)
 	updateSilent(camera, center)
-	updateAim(camera, center, stepDt)
-	pcall(runInputAssist, camera, center)
-	pcall(catchProjectiles, camera)
+	-- silent path must leave the camera untouched; checked before the opt-in aim assist runs
 	camState.fixed = CamGuard.unchanged(camera, 1e-4)
 	if not camState.fixed then
 		camState.changedFrames = camState.changedFrames + 1
 	end
+	updateAim(camera, center, stepDt)
+	pcall(runInputAssist, camera, center)
+	pcall(catchProjectiles, camera)
 end)
 
 renderConn = RunService.RenderStepped:Connect(function(dt)
