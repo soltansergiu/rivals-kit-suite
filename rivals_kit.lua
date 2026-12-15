@@ -1,9 +1,9 @@
 -- RIVALS KIT :: control deck
--- Version v1.1.1
+-- Version v1.2.0
 -- Menu: RightShift  |  ESP boxes, aim assist, silent aim, click scanner
 -- Pure ScreenGui overlay + render kit boxes. No Drawing required.
 
-local VERSION = "v1.1.1"
+local VERSION = "v1.2.0"
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -175,6 +175,11 @@ end
 ----------------------------------------------------------------------
 -- Kit helpers
 ----------------------------------------------------------------------
+local TweenService = nil
+pcall(function()
+	TweenService = game:GetService("TweenService")
+end)
+
 local function createInstance(className, props, parent)
 	local inst = Instance.new(className)
 	for k, v in pairs(props) do
@@ -190,10 +195,11 @@ local function addCorner(parent, radius)
 	return createInstance("UICorner", { CornerRadius = UDim.new(0, radius) }, parent)
 end
 
-local function addStroke(parent, color, thickness)
+local function addStroke(parent, color, thickness, transparency)
 	return createInstance("UIStroke", {
 		Color = color,
 		Thickness = thickness or 1,
+		Transparency = transparency or 0,
 		ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
 	}, parent)
 end
@@ -218,29 +224,59 @@ local function roundToStep(value, min, max, step)
 end
 
 ----------------------------------------------------------------------
--- UiKit (from ui_kit, plain Lua port)
+-- UiKit (Framer-style obsidian control deck, pure Instance.new)
 ----------------------------------------------------------------------
 local UiKit = {}
 
 UiKit.THEME = {
-	Bg = Color3.fromRGB(14, 15, 28),
-	Panel = Color3.fromRGB(20, 22, 40),
-	Sidebar = Color3.fromRGB(17, 19, 35),
-	Header = Color3.fromRGB(23, 25, 46),
-	Card = Color3.fromRGB(27, 30, 54),
-	CardHover = Color3.fromRGB(34, 38, 68),
-	Input = Color3.fromRGB(16, 18, 33),
-	Border = Color3.fromRGB(48, 53, 92),
-	Primary = Color3.fromRGB(139, 92, 246),
-	PrimaryDark = Color3.fromRGB(102, 62, 196),
-	Secondary = Color3.fromRGB(34, 211, 238),
-	Text = Color3.fromRGB(238, 240, 255),
-	Muted = Color3.fromRGB(148, 154, 192),
-	Success = Color3.fromRGB(52, 211, 153),
-	Danger = Color3.fromRGB(248, 113, 113),
+	-- Obsidian layered surfaces
+	Bg = Color3.fromRGB(11, 11, 15),
+	Panel = Color3.fromRGB(11, 11, 15),
+	Sidebar = Color3.fromRGB(14, 15, 21),
+	Header = Color3.fromRGB(14, 15, 22),
+	Card = Color3.fromRGB(18, 19, 27),
+	CardHover = Color3.fromRGB(24, 26, 37),
+	CardPress = Color3.fromRGB(29, 32, 46),
+	TabActive = Color3.fromRGB(24, 26, 38),
+	TabHover = Color3.fromRGB(20, 22, 32),
+	Input = Color3.fromRGB(12, 13, 19),
+	InputHover = Color3.fromRGB(16, 18, 26),
+
+	-- Borders & translucent hairlines
+	Border = Color3.fromRGB(38, 41, 58),
+	Hairline = Color3.fromRGB(255, 255, 255),
+	HairlineAlpha = 0.91,
+	HairlineHoverAlpha = 0.82,
+	HairlineActiveAlpha = 0.72,
+
+	-- Electric Indigo -> Cyan accent palette
+	Primary = Color3.fromRGB(110, 123, 255),
+	PrimaryDark = Color3.fromRGB(78, 90, 214),
+	Secondary = Color3.fromRGB(68, 224, 255),
+	AccentTint = Color3.fromRGB(30, 34, 58),
+
+	-- Typography & semantic states
+	Text = Color3.fromRGB(244, 245, 250),
+	TextSoft = Color3.fromRGB(194, 199, 218),
+	Muted = Color3.fromRGB(130, 136, 160),
+	Subtle = Color3.fromRGB(98, 104, 128),
+	Success = Color3.fromRGB(74, 222, 128),
+	Danger = Color3.fromRGB(255, 107, 107),
+	DangerBg = Color3.fromRGB(46, 22, 28),
+
+	-- Fonts
+	FontRegular = Enum.Font.Gotham,
 	Font = Enum.Font.GothamMedium,
 	FontBold = Enum.Font.GothamBold,
 	FontMono = Enum.Font.Code,
+}
+
+UiKit._TWEEN = {
+	Fast = TweenInfo.new(0.10, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+	Hover = TweenInfo.new(0.16, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+	Smooth = TweenInfo.new(0.22, Enum.EasingStyle.Quint, Enum.EasingDirection.Out),
+	Spring = TweenInfo.new(0.26, Enum.EasingStyle.Back, Enum.EasingDirection.Out),
+	Open = TweenInfo.new(0.20, Enum.EasingStyle.Quint, Enum.EasingDirection.Out),
 }
 
 UiKit.cfg = {}
@@ -249,12 +285,98 @@ UiKit._syncListeners = {}
 UiKit._widgetUpdaters = {}
 UiKit._tabs = {}
 UiKit._pages = {}
+UiKit._connections = {}
 UiKit._activeTab = nil
 UiKit._gui = nil
 UiKit._window = nil
+UiKit._windowScale = nil
 UiKit._header = nil
+UiKit._statusLabel = nil
+UiKit._statusDot = nil
 UiKit._pagesContainer = nil
 UiKit._sidebarList = nil
+UiKit._onCloseCallback = nil
+
+function UiKit._tween(inst, info, props)
+	if inst == nil then
+		return nil
+	end
+	if TweenService ~= nil then
+		local ok, tw = pcall(function()
+			local created = TweenService:Create(inst, info, props)
+			created:Play()
+			return created
+		end)
+		if ok then
+			return tw
+		end
+	end
+	for k, v in pairs(props) do
+		pcall(function()
+			inst[k] = v
+		end)
+	end
+	return nil
+end
+
+function UiKit._trackConn(conn)
+	if conn ~= nil then
+		table.insert(UiKit._connections, conn)
+	end
+	return conn
+end
+
+function UiKit._clearConns()
+	for i = #UiKit._connections, 1, -1 do
+		local conn = UiKit._connections[i]
+		if conn ~= nil and conn.Connected then
+			pcall(function()
+				conn:Disconnect()
+			end)
+		end
+		UiKit._connections[i] = nil
+	end
+end
+
+function UiKit._letterSpace(text)
+	local upper = string.upper(tostring(text or ""))
+	local out = {}
+	local len = #upper
+	for i = 1, len do
+		local ch = string.sub(upper, i, i)
+		if ch == " " then
+			out[#out + 1] = "  "
+		else
+			out[#out + 1] = ch
+			if i < len and string.sub(upper, i + 1, i + 1) ~= " " then
+				out[#out + 1] = " "
+			end
+		end
+	end
+	return table.concat(out)
+end
+
+function UiKit._formatSlider(val, step)
+	if step ~= nil and step > 0 and step < 1 then
+		local decimals = 1
+		if step < 0.099 then
+			decimals = 2
+		end
+		if step < 0.0099 then
+			decimals = 3
+		end
+		return string.format("%." .. tostring(decimals) .. "f", val)
+	end
+	return tostring(math.round(val))
+end
+
+function UiKit._makeAccentGradient(parent, rotation)
+	local THEME = UiKit.THEME
+	return createInstance("UIGradient", {
+		Color = ColorSequence.new(THEME.Primary, THEME.Secondary),
+		Rotation = rotation or 0,
+	}, parent)
+end
 
 function UiKit.registerSync(key, fn)
 	if not UiKit._syncListeners[key] then
@@ -296,19 +418,66 @@ function UiKit.switchTab(key)
 	if not target then
 		return
 	end
+	local THEME = UiKit.THEME
+	local TWEEN = UiKit._TWEEN
 	UiKit._activeTab = key
+
 	for tabKey, tabData in pairs(UiKit._tabs) do
 		local isActive = (tabKey == key)
 		tabData.page.Visible = isActive
-		tabData.button.BackgroundColor3 = isActive and UiKit.THEME.Card or UiKit.THEME.Sidebar
-		tabData.button.TextColor3 = isActive and UiKit.THEME.Text or UiKit.THEME.Muted
-		tabData.indicator.Visible = isActive
+		tabData.active = isActive
+
+		if isActive then
+			UiKit._tween(tabData.button, TWEEN.Smooth, {
+				BackgroundColor3 = THEME.TabActive,
+				BackgroundTransparency = 0,
+			})
+			UiKit._tween(tabData.label, TWEEN.Smooth, {
+				TextColor3 = THEME.Text,
+				Position = UDim2.fromOffset(26, 0),
+			})
+			UiKit._tween(tabData.stroke, TWEEN.Smooth, {
+				Transparency = 0.84,
+			})
+			tabData.indicator.Visible = true
+			tabData.indicator.Size = UDim2.fromOffset(2, 2)
+			UiKit._tween(tabData.indicator, TWEEN.Spring, {
+				Size = UDim2.fromOffset(6, 6),
+				BackgroundTransparency = 0,
+			})
+			if tabData.underline then
+				tabData.underline.Visible = true
+				tabData.underline.Size = UDim2.new(0, 0, 0, 2)
+				UiKit._tween(tabData.underline, TWEEN.Smooth, {
+					Size = UDim2.new(1, -24, 0, 2),
+					BackgroundTransparency = 0.15,
+				})
+			end
+		else
+			UiKit._tween(tabData.button, TWEEN.Hover, {
+				BackgroundColor3 = THEME.TabHover,
+				BackgroundTransparency = 1,
+			})
+			UiKit._tween(tabData.label, TWEEN.Hover, {
+				TextColor3 = THEME.Muted,
+				Position = UDim2.fromOffset(14, 0),
+			})
+			UiKit._tween(tabData.stroke, TWEEN.Hover, {
+				Transparency = 1,
+			})
+			tabData.indicator.Visible = false
+			if tabData.underline then
+				tabData.underline.Visible = false
+			end
+		end
 	end
 end
 
 function UiKit.createBuilder(page)
 	local THEME = UiKit.THEME
+	local TWEEN = UiKit._TWEEN
 	local order = 0
+	local sectionCount = 0
 	local finished = false
 
 	local function nextOrder()
@@ -316,45 +485,90 @@ function UiKit.createBuilder(page)
 		return order
 	end
 
-	local function makeCard(height)
+	local function bindCardMotion(card, stroke, interactiveTarget)
+		local hovered = false
+		local pressed = false
+
+		local function applySurface()
+			if pressed then
+				UiKit._tween(card, TWEEN.Fast, { BackgroundColor3 = THEME.CardPress })
+				UiKit._tween(stroke, TWEEN.Fast, { Transparency = THEME.HairlineActiveAlpha })
+			elseif hovered then
+				UiKit._tween(card, TWEEN.Hover, { BackgroundColor3 = THEME.CardHover })
+				UiKit._tween(stroke, TWEEN.Hover, { Transparency = THEME.HairlineHoverAlpha })
+			else
+				UiKit._tween(card, TWEEN.Hover, { BackgroundColor3 = THEME.Card })
+				UiKit._tween(stroke, TWEEN.Hover, { Transparency = THEME.HairlineAlpha })
+			end
+		end
+
+		local target = interactiveTarget or card
+		target.MouseEnter:Connect(function()
+			hovered = true
+			applySurface()
+		end)
+		target.MouseLeave:Connect(function()
+			hovered = false
+			pressed = false
+			applySurface()
+		end)
+		if target:IsA("GuiButton") then
+			target.MouseButton1Down:Connect(function()
+				pressed = true
+				applySurface()
+			end)
+			target.MouseButton1Up:Connect(function()
+				pressed = false
+				applySurface()
+			end)
+		end
+
+		return applySurface
+	end
+
+	local function makeCard(height, customName)
+		local idx = order + 1
 		local card = createInstance("Frame", {
-			Name = "Card_" .. tostring(order + 1),
+			Name = customName or ("Card_" .. tostring(idx)),
 			Size = UDim2.new(1, 0, 0, height),
 			BackgroundColor3 = THEME.Card,
 			BorderSizePixel = 0,
 			LayoutOrder = nextOrder(),
 		}, page)
-		addCorner(card, 7)
-		addStroke(card, THEME.Border, 1)
-		return card
+		addCorner(card, 12)
+		local stroke = addStroke(card, THEME.Hairline, 1, THEME.HairlineAlpha)
+		return card, stroke
 	end
 
 	local function makeTitleAndDesc(parent, labelText, descText, rightReserve)
+		local hasDesc = (descText ~= nil and descText ~= "")
 		createInstance("TextLabel", {
 			Name = "Title",
-			Size = UDim2.new(1, -rightReserve, 0, 18),
-			Position = UDim2.fromOffset(12, descText and 8 or 13),
+			Size = UDim2.new(1, -(rightReserve + 16), 0, 18),
+			Position = UDim2.fromOffset(16, hasDesc and 11 or 15),
 			BackgroundTransparency = 1,
-			Font = THEME.FontBold,
+			Font = THEME.Font,
 			Text = labelText,
 			TextColor3 = THEME.Text,
 			TextSize = 13,
 			TextXAlignment = Enum.TextXAlignment.Left,
 			TextTruncate = Enum.TextTruncate.AtEnd,
+			ZIndex = 2,
 		}, parent)
 
-		if descText and descText ~= "" then
+		if hasDesc then
 			createInstance("TextLabel", {
 				Name = "Description",
-				Size = UDim2.new(1, -rightReserve, 0, 14),
-				Position = UDim2.fromOffset(12, 26),
+				Size = UDim2.new(1, -(rightReserve + 16), 0, 15),
+				Position = UDim2.fromOffset(16, 31),
 				BackgroundTransparency = 1,
-				Font = THEME.Font,
+				Font = THEME.FontRegular,
 				Text = descText,
 				TextColor3 = THEME.Muted,
 				TextSize = 11,
 				TextXAlignment = Enum.TextXAlignment.Left,
 				TextTruncate = Enum.TextTruncate.AtEnd,
+				ZIndex = 2,
 			}, parent)
 		end
 	end
@@ -365,22 +579,37 @@ function UiKit.createBuilder(page)
 		if finished then
 			return builder
 		end
+		sectionCount = sectionCount + 1
+		local isFirst = (sectionCount == 1)
+		local holderHeight = isFirst and 24 or 34
+		local topOffset = isFirst and 4 or 14
+
 		local holder = createInstance("Frame", {
 			Name = "Section_" .. title,
-			Size = UDim2.new(1, 0, 0, 24),
+			Size = UDim2.new(1, 0, 0, holderHeight),
 			BackgroundTransparency = 1,
 			LayoutOrder = nextOrder(),
 		}, page)
 
+		local accentDot = createInstance("Frame", {
+			Name = "SectionDot",
+			Size = UDim2.fromOffset(4, 4),
+			Position = UDim2.fromOffset(2, topOffset + 6),
+			BackgroundColor3 = Color3.new(1, 1, 1),
+			BorderSizePixel = 0,
+		}, holder)
+		addCorner(accentDot, 99)
+		UiKit._makeAccentGradient(accentDot, 45)
+
 		createInstance("TextLabel", {
 			Name = "SectionLabel",
-			Size = UDim2.new(1, 0, 1, 0),
-			Position = UDim2.fromOffset(2, 4),
+			Size = UDim2.new(1, -14, 0, 16),
+			Position = UDim2.fromOffset(12, topOffset),
 			BackgroundTransparency = 1,
 			Font = THEME.FontBold,
-			Text = string.upper(title),
-			TextColor3 = THEME.Secondary,
-			TextSize = 11,
+			Text = UiKit._letterSpace(title),
+			TextColor3 = THEME.Subtle,
+			TextSize = 10,
 			TextXAlignment = Enum.TextXAlignment.Left,
 		}, holder)
 
@@ -391,27 +620,42 @@ function UiKit.createBuilder(page)
 		if finished then
 			return builder
 		end
-		local card = makeCard(desc and 48 or 42)
-		makeTitleAndDesc(card, label, desc, 68)
+		local hasDesc = (desc ~= nil and desc ~= "")
+		local card, cardStroke = makeCard(hasDesc and 58 or 48, "Toggle_" .. key)
+		makeTitleAndDesc(card, label, desc, 74)
 
 		local track = createInstance("Frame", {
 			Name = "Track",
-			Size = UDim2.fromOffset(42, 22),
-			Position = UDim2.new(1, -54, 0.5, -11),
+			Size = UDim2.fromOffset(44, 24),
+			Position = UDim2.new(1, -60, 0.5, -12),
 			BackgroundColor3 = THEME.Input,
 			BorderSizePixel = 0,
+			ZIndex = 2,
 		}, card)
-		addCorner(track, 11)
-		local trackStroke = addStroke(track, THEME.Border, 1)
+		addCorner(track, 12)
+		local trackStroke = addStroke(track, THEME.Hairline, 1, 0.88)
+
+		local trackFill = createInstance("Frame", {
+			Name = "TrackFill",
+			Size = UDim2.fromScale(1, 1),
+			BackgroundColor3 = Color3.new(1, 1, 1),
+			BackgroundTransparency = 1,
+			BorderSizePixel = 0,
+			ZIndex = 2,
+		}, track)
+		addCorner(trackFill, 12)
+		UiKit._makeAccentGradient(trackFill, 0)
 
 		local knob = createInstance("Frame", {
 			Name = "Knob",
-			Size = UDim2.fromOffset(16, 16),
+			Size = UDim2.fromOffset(18, 18),
 			Position = UDim2.fromOffset(3, 3),
 			BackgroundColor3 = THEME.Muted,
 			BorderSizePixel = 0,
+			ZIndex = 3,
 		}, track)
-		addCorner(knob, 8)
+		addCorner(knob, 9)
+		addStroke(knob, Color3.fromRGB(0, 0, 0), 1, 0.82)
 
 		local hitBtn = createInstance("TextButton", {
 			Name = "ToggleBtn_" .. key,
@@ -419,15 +663,71 @@ function UiKit.createBuilder(page)
 			BackgroundTransparency = 1,
 			Text = "",
 			AutoButtonColor = false,
+			ZIndex = 5,
 		}, card)
+
+		bindCardMotion(card, cardStroke, hitBtn)
+
+		local currentOn = false
+		local initialized = false
 
 		local function renderState(val)
 			local on = (val == true)
-			track.BackgroundColor3 = on and THEME.Primary or THEME.Input
-			trackStroke.Color = on and THEME.Primary or THEME.Border
-			knob.Position = on and UDim2.fromOffset(23, 3) or UDim2.fromOffset(3, 3)
-			knob.BackgroundColor3 = on and THEME.Text or THEME.Muted
+			currentOn = on
+			local targetPos = on and UDim2.fromOffset(23, 3) or UDim2.fromOffset(3, 3)
+			local targetKnobColor = on and Color3.fromRGB(255, 255, 255) or THEME.Muted
+			local targetFillAlpha = on and 0 or 1
+			local targetStrokeColor = on and THEME.Primary or THEME.Hairline
+			local targetStrokeAlpha = on and 0.45 or 0.88
+
+			if not initialized then
+				initialized = true
+				knob.Position = targetPos
+				knob.Size = UDim2.fromOffset(18, 18)
+				knob.BackgroundColor3 = targetKnobColor
+				trackFill.BackgroundTransparency = targetFillAlpha
+				trackStroke.Color = targetStrokeColor
+				trackStroke.Transparency = targetStrokeAlpha
+				return
+			end
+
+			UiKit._tween(knob, TWEEN.Spring, {
+				Position = targetPos,
+				Size = UDim2.fromOffset(18, 18),
+				BackgroundColor3 = targetKnobColor,
+			})
+			UiKit._tween(trackFill, TWEEN.Smooth, {
+				BackgroundTransparency = targetFillAlpha,
+			})
+			UiKit._tween(trackStroke, TWEEN.Smooth, {
+				Color = targetStrokeColor,
+				Transparency = targetStrokeAlpha,
+			})
 		end
+
+		hitBtn.MouseButton1Down:Connect(function()
+			local pressPos = currentOn and UDim2.fromOffset(20, 3) or UDim2.fromOffset(3, 3)
+			UiKit._tween(knob, TWEEN.Fast, {
+				Size = UDim2.fromOffset(21, 18),
+				Position = pressPos,
+			})
+		end)
+
+		hitBtn.MouseButton1Up:Connect(function()
+			local restPos = currentOn and UDim2.fromOffset(23, 3) or UDim2.fromOffset(3, 3)
+			UiKit._tween(knob, TWEEN.Hover, {
+				Size = UDim2.fromOffset(18, 18),
+				Position = restPos,
+			})
+		end)
+
+		hitBtn.MouseLeave:Connect(function()
+			local restPos = currentOn and UDim2.fromOffset(23, 3) or UDim2.fromOffset(3, 3)
+			UiKit._tween(knob, TWEEN.Hover, {
+				Size = UDim2.fromOffset(18, 18),
+				Position = restPos,
+			})
+		end)
 
 		UiKit._buttons[key] = hitBtn
 		UiKit._widgetUpdaters[key] = renderState
@@ -444,66 +744,128 @@ function UiKit.createBuilder(page)
 		if finished then
 			return builder
 		end
-		local card = makeCard(desc and 64 or 56)
-		makeTitleAndDesc(card, label, desc, 74)
+		local hasDesc = (desc ~= nil and desc ~= "")
+		local card, cardStroke = makeCard(hasDesc and 76 or 66, "Slider_" .. key)
+		makeTitleAndDesc(card, label, desc, 84)
+
+		local valuePill = createInstance("Frame", {
+			Name = "ValuePill",
+			Size = UDim2.fromOffset(62, 22),
+			Position = UDim2.new(1, -78, 0, hasDesc and 11 or 12),
+			BackgroundColor3 = THEME.Input,
+			BorderSizePixel = 0,
+			ZIndex = 2,
+		}, card)
+		addCorner(valuePill, 6)
+		local pillStroke = addStroke(valuePill, THEME.Hairline, 1, 0.90)
 
 		local valueLabel = createInstance("TextLabel", {
 			Name = "ValueLabel",
-			Size = UDim2.fromOffset(60, 18),
-			Position = UDim2.new(1, -72, 0, 8),
+			Size = UDim2.fromScale(1, 1),
 			BackgroundTransparency = 1,
 			Font = THEME.FontMono,
-			Text = tostring(UiKit.cfg[key] or min),
+			Text = UiKit._formatSlider(tonumber(UiKit.cfg[key]) or min, step),
 			TextColor3 = THEME.Secondary,
-			TextSize = 12,
-			TextXAlignment = Enum.TextXAlignment.Right,
-		}, card)
+			TextSize = 11,
+			TextXAlignment = Enum.TextXAlignment.Center,
+			ZIndex = 3,
+		}, valuePill)
 
 		local barBg = createInstance("Frame", {
 			Name = "BarBg",
-			Size = UDim2.new(1, -24, 0, 8),
-			Position = UDim2.new(0, 12, 1, -16),
+			Size = UDim2.new(1, -32, 0, 6),
+			Position = UDim2.new(0, 16, 1, -17),
 			BackgroundColor3 = THEME.Input,
 			BorderSizePixel = 0,
+			ZIndex = 2,
 		}, card)
-		addCorner(barBg, 4)
-		addStroke(barBg, THEME.Border, 1)
+		addCorner(barBg, 99)
+		addStroke(barBg, THEME.Hairline, 1, 0.91)
 
 		local fill = createInstance("Frame", {
 			Name = "Fill",
 			Size = UDim2.fromScale(0, 1),
-			BackgroundColor3 = THEME.Primary,
+			BackgroundColor3 = Color3.new(1, 1, 1),
 			BorderSizePixel = 0,
+			ZIndex = 3,
 		}, barBg)
-		addCorner(fill, 4)
+		addCorner(fill, 99)
+		UiKit._makeAccentGradient(fill, 0)
 
-		createInstance("UIGradient", {
-			Color = ColorSequence.new(THEME.Primary, THEME.Secondary),
-		}, fill)
+		local thumb = createInstance("Frame", {
+			Name = "Thumb",
+			Size = UDim2.fromOffset(14, 14),
+			AnchorPoint = Vector2.new(0.5, 0.5),
+			Position = UDim2.fromScale(0, 0.5),
+			BackgroundColor3 = Color3.fromRGB(246, 248, 255),
+			BorderSizePixel = 0,
+			ZIndex = 4,
+		}, barBg)
+		addCorner(thumb, 99)
+		local thumbStroke = addStroke(thumb, THEME.Primary, 2, 0.15)
 
 		local hitBtn = createInstance("TextButton", {
 			Name = "SliderBtn_" .. key,
-			Size = UDim2.new(1, 0, 0, 20),
-			Position = UDim2.new(0, 0, 0.5, -10),
+			Size = UDim2.new(1, 8, 0, 26),
+			Position = UDim2.new(0, -4, 0.5, -13),
 			BackgroundTransparency = 1,
 			Text = "",
 			AutoButtonColor = false,
+			ZIndex = 5,
 		}, barBg)
+
+		bindCardMotion(card, cardStroke, card)
+
+		local dragging = false
+		local barHovered = false
+		local initialized = false
+
+		local function updateVisualFocus()
+			if dragging then
+				UiKit._tween(thumb, TWEEN.Fast, { Size = UDim2.fromOffset(16, 16) })
+				UiKit._tween(thumbStroke, TWEEN.Fast, { Color = THEME.Secondary, Transparency = 0 })
+				UiKit._tween(pillStroke, TWEEN.Fast, { Color = THEME.Secondary, Transparency = 0.45 })
+			elseif barHovered then
+				UiKit._tween(thumb, TWEEN.Hover, { Size = UDim2.fromOffset(15, 15) })
+				UiKit._tween(thumbStroke, TWEEN.Hover, { Color = THEME.Secondary, Transparency = 0.1 })
+				UiKit._tween(pillStroke, TWEEN.Hover, { Color = THEME.Hairline, Transparency = 0.82 })
+			else
+				UiKit._tween(thumb, TWEEN.Hover, { Size = UDim2.fromOffset(14, 14) })
+				UiKit._tween(thumbStroke, TWEEN.Hover, { Color = THEME.Primary, Transparency = 0.15 })
+				UiKit._tween(pillStroke, TWEEN.Hover, { Color = THEME.Hairline, Transparency = 0.90 })
+			end
+		end
+
+		hitBtn.MouseEnter:Connect(function()
+			barHovered = true
+			updateVisualFocus()
+		end)
+		hitBtn.MouseLeave:Connect(function()
+			barHovered = false
+			updateVisualFocus()
+		end)
 
 		local function renderState(val)
 			local num = tonumber(val) or min
 			local clamped = roundToStep(num, min, max, step)
 			local span = math.max(max - min, 1e-6)
 			local alpha = math.clamp((clamped - min) / span, 0, 1)
-			fill.Size = UDim2.fromScale(alpha, 1)
-			valueLabel.Text = tostring(clamped)
+			valueLabel.Text = UiKit._formatSlider(clamped, step)
+
+			if dragging or not initialized then
+				initialized = true
+				fill.Size = UDim2.fromScale(alpha, 1)
+				thumb.Position = UDim2.fromScale(alpha, 0.5)
+			else
+				UiKit._tween(fill, TWEEN.Fast, { Size = UDim2.fromScale(alpha, 1) })
+				UiKit._tween(thumb, TWEEN.Fast, { Position = UDim2.fromScale(alpha, 0.5) })
+			end
 		end
 
 		UiKit._buttons[key] = hitBtn
 		UiKit._widgetUpdaters[key] = renderState
 		renderState(UiKit.cfg[key] ~= nil and UiKit.cfg[key] or min)
 
-		local dragging = false
 		local function updateFromX(inputX)
 			local width = math.max(barBg.AbsoluteSize.X, 1)
 			local alpha = math.clamp((inputX - barBg.AbsolutePosition.X) / width, 0, 1)
@@ -515,25 +877,27 @@ function UiKit.createBuilder(page)
 		hitBtn.InputBegan:Connect(function(input)
 			if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
 				dragging = true
+				updateVisualFocus()
 				if input.Position ~= nil then
 					updateFromX(input.Position.X)
 				end
 			end
 		end)
 
-		UserInputService.InputChanged:Connect(function(input)
+		UiKit._trackConn(UserInputService.InputChanged:Connect(function(input)
 			if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
 				if input.Position ~= nil then
 					updateFromX(input.Position.X)
 				end
 			end
-		end)
+		end))
 
-		UserInputService.InputEnded:Connect(function(input)
-			if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		UiKit._trackConn(UserInputService.InputEnded:Connect(function(input)
+			if dragging and (input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch) then
 				dragging = false
+				updateVisualFocus()
 			end
-		end)
+		end))
 
 		return builder
 	end
@@ -542,8 +906,14 @@ function UiKit.createBuilder(page)
 		if finished then
 			return builder
 		end
-		local baseHeight = desc and 48 or 42
-		local optionHeight = 26
+		local hasDesc = (desc ~= nil and desc ~= "")
+		local baseHeight = hasDesc and 58 or 48
+		local optionHeight = 30
+		local optionGap = 2
+		local listPad = 4
+		local optCount = #options
+		local listHeight = (optCount * optionHeight) + (math.max(optCount - 1, 0) * optionGap) + (listPad * 2)
+
 		local holder = createInstance("Frame", {
 			Name = "Dropdown_" .. key,
 			Size = UDim2.new(1, 0, 0, baseHeight),
@@ -552,63 +922,197 @@ function UiKit.createBuilder(page)
 			ClipsDescendants = true,
 			LayoutOrder = nextOrder(),
 		}, page)
-		addCorner(holder, 7)
-		addStroke(holder, THEME.Border, 1)
+		addCorner(holder, 12)
+		local holderStroke = addStroke(holder, THEME.Hairline, 1, THEME.HairlineAlpha)
 
-		makeTitleAndDesc(holder, label, desc, 164)
+		bindCardMotion(holder, holderStroke, holder)
+		makeTitleAndDesc(holder, label, desc, 174)
 
 		local selectBtn = createInstance("TextButton", {
 			Name = "DropdownBtn_" .. key,
-			Size = UDim2.fromOffset(140, 26),
-			Position = UDim2.new(1, -152, 0, math.floor((baseHeight - 26) / 2)),
+			Size = UDim2.fromOffset(146, 30),
+			Position = UDim2.new(1, -162, 0, math.floor((baseHeight - 30) / 2)),
 			BackgroundColor3 = THEME.Input,
+			BorderSizePixel = 0,
 			Font = THEME.Font,
 			Text = tostring(UiKit.cfg[key] or options[1] or ""),
 			TextColor3 = THEME.Text,
 			TextSize = 12,
+			TextXAlignment = Enum.TextXAlignment.Left,
+			TextTruncate = Enum.TextTruncate.AtEnd,
 			AutoButtonColor = false,
+			ZIndex = 3,
 		}, holder)
-		addCorner(selectBtn, 5)
-		addStroke(selectBtn, THEME.Border, 1)
+		addCorner(selectBtn, 8)
+		addPadding(selectBtn, 0, 26, 0, 11)
+		local selectStroke = addStroke(selectBtn, THEME.Hairline, 1, 0.89)
+
+		local chevron = createInstance("TextLabel", {
+			Name = "Chevron",
+			Size = UDim2.fromOffset(16, 16),
+			Position = UDim2.new(1, 6, 0.5, -8),
+			BackgroundTransparency = 1,
+			Font = THEME.FontBold,
+			Text = "v",
+			TextColor3 = THEME.Muted,
+			TextSize = 11,
+			TextXAlignment = Enum.TextXAlignment.Center,
+			ZIndex = 4,
+		}, selectBtn)
+
+		local expanded = false
+		local expandToken = 0
+		local optionRows = {}
+
+		selectBtn.MouseEnter:Connect(function()
+			UiKit._tween(selectBtn, TWEEN.Hover, { BackgroundColor3 = THEME.InputHover })
+			if not expanded then
+				UiKit._tween(selectStroke, TWEEN.Hover, { Transparency = 0.78 })
+			end
+		end)
+		selectBtn.MouseLeave:Connect(function()
+			UiKit._tween(selectBtn, TWEEN.Hover, { BackgroundColor3 = THEME.Input })
+			if not expanded then
+				UiKit._tween(selectStroke, TWEEN.Hover, { Transparency = 0.89 })
+			end
+		end)
 
 		local listFrame = createInstance("Frame", {
 			Name = "Options",
-			Size = UDim2.new(1, -24, 0, #options * optionHeight),
-			Position = UDim2.fromOffset(12, baseHeight + 2),
+			Size = UDim2.new(1, -32, 0, listHeight),
+			Position = UDim2.fromOffset(16, baseHeight + 2),
 			BackgroundColor3 = THEME.Input,
 			BorderSizePixel = 0,
+			Visible = false,
+			ZIndex = 3,
 		}, holder)
-		addCorner(listFrame, 6)
-		addStroke(listFrame, THEME.Border, 1)
+		addCorner(listFrame, 10)
+		addStroke(listFrame, THEME.Hairline, 1, 0.90)
+		addPadding(listFrame, listPad, listPad, listPad, listPad)
 
 		createInstance("UIListLayout", {
 			SortOrder = Enum.SortOrder.LayoutOrder,
+			Padding = UDim.new(0, optionGap),
 		}, listFrame)
 
-		local expanded = false
 		local function setExpanded(state)
 			expanded = state
-			holder.Size = UDim2.new(1, 0, 0, expanded and (baseHeight + #options * optionHeight + 10) or baseHeight)
+			expandToken = expandToken + 1
+			local token = expandToken
+
+			if expanded then
+				listFrame.Visible = true
+				local targetHeight = baseHeight + listHeight + 14
+				UiKit._tween(holder, TWEEN.Smooth, {
+					Size = UDim2.new(1, 0, 0, targetHeight),
+				})
+				UiKit._tween(chevron, TWEEN.Smooth, {
+					Rotation = 180,
+					TextColor3 = THEME.Secondary,
+				})
+				UiKit._tween(selectStroke, TWEEN.Hover, {
+					Color = THEME.Primary,
+					Transparency = 0.45,
+				})
+			else
+				local tw = UiKit._tween(holder, TWEEN.Smooth, {
+					Size = UDim2.new(1, 0, 0, baseHeight),
+				})
+				UiKit._tween(chevron, TWEEN.Smooth, {
+					Rotation = 0,
+					TextColor3 = THEME.Muted,
+				})
+				UiKit._tween(selectStroke, TWEEN.Hover, {
+					Color = THEME.Hairline,
+					Transparency = 0.89,
+				})
+				if tw ~= nil then
+					tw.Completed:Connect(function()
+						if expandToken == token and not expanded then
+							listFrame.Visible = false
+						end
+					end)
+				else
+					listFrame.Visible = false
+				end
+			end
 		end
 
 		local function renderState(val)
-			selectBtn.Text = tostring(val) .. (expanded and "  ^" or "  v")
+			local strVal = tostring(val or "")
+			selectBtn.Text = strVal
+			for _, row in ipairs(optionRows) do
+				local isSelected = (tostring(row.value) == strVal)
+				row.selected = isSelected
+				row.dot.Visible = isSelected
+				if isSelected then
+					row.btn.BackgroundColor3 = THEME.AccentTint
+					row.btn.BackgroundTransparency = 0.2
+					row.btn.TextColor3 = THEME.Text
+				else
+					row.btn.BackgroundColor3 = THEME.CardHover
+					row.btn.BackgroundTransparency = 1
+					row.btn.TextColor3 = THEME.TextSoft
+				end
+			end
 		end
 
 		for idx, opt in ipairs(options) do
 			local optBtn = createInstance("TextButton", {
 				Name = "Option_" .. tostring(idx),
 				Size = UDim2.new(1, 0, 0, optionHeight),
-				BackgroundColor3 = THEME.Input,
+				BackgroundColor3 = THEME.CardHover,
+				BackgroundTransparency = 1,
 				BorderSizePixel = 0,
 				Font = THEME.Font,
-				Text = "  " .. opt,
-				TextColor3 = THEME.Text,
+				Text = tostring(opt),
+				TextColor3 = THEME.TextSoft,
 				TextSize = 12,
 				TextXAlignment = Enum.TextXAlignment.Left,
 				LayoutOrder = idx,
-				AutoButtonColor = true,
+				AutoButtonColor = false,
+				ZIndex = 4,
 			}, listFrame)
+			addCorner(optBtn, 7)
+			addPadding(optBtn, 0, 24, 0, 10)
+
+			local dot = createInstance("Frame", {
+				Name = "SelectedDot",
+				Size = UDim2.fromOffset(6, 6),
+				Position = UDim2.new(1, 8, 0.5, -3),
+				BackgroundColor3 = Color3.new(1, 1, 1),
+				BorderSizePixel = 0,
+				Visible = false,
+				ZIndex = 5,
+			}, optBtn)
+			addCorner(dot, 99)
+			UiKit._makeAccentGradient(dot, 45)
+
+			local row = {
+				btn = optBtn,
+				dot = dot,
+				value = opt,
+				selected = false,
+			}
+			optionRows[#optionRows + 1] = row
+
+			optBtn.MouseEnter:Connect(function()
+				if not row.selected then
+					UiKit._tween(optBtn, TWEEN.Fast, {
+						BackgroundColor3 = THEME.CardHover,
+						BackgroundTransparency = 0.25,
+						TextColor3 = THEME.Text,
+					})
+				end
+			end)
+			optBtn.MouseLeave:Connect(function()
+				if not row.selected then
+					UiKit._tween(optBtn, TWEEN.Fast, {
+						BackgroundTransparency = 1,
+						TextColor3 = THEME.TextSoft,
+					})
+				end
+			end)
 
 			optBtn.MouseButton1Click:Connect(function()
 				setExpanded(false)
@@ -623,7 +1127,6 @@ function UiKit.createBuilder(page)
 
 		selectBtn.MouseButton1Click:Connect(function()
 			setExpanded(not expanded)
-			renderState(UiKit.cfg[key])
 		end)
 
 		return builder
@@ -633,32 +1136,64 @@ function UiKit.createBuilder(page)
 		if finished then
 			return builder
 		end
-		local card = makeCard(desc and 48 or 42)
-		makeTitleAndDesc(card, label, desc, 168)
+		local hasDesc = (desc ~= nil and desc ~= "")
+		local card, cardStroke = makeCard(hasDesc and 58 or 48, "Textbox_" .. key)
+		makeTitleAndDesc(card, label, desc, 188)
 
 		local box = createInstance("TextBox", {
 			Name = "TextBox_" .. key,
-			Size = UDim2.fromOffset(144, 26),
-			Position = UDim2.new(1, -156, 0.5, -13),
+			Size = UDim2.fromOffset(162, 30),
+			Position = UDim2.new(1, -178, 0.5, -15),
 			BackgroundColor3 = THEME.Input,
+			BorderSizePixel = 0,
 			Font = THEME.Font,
 			Text = tostring(UiKit.cfg[key] or ""),
 			PlaceholderText = placeholder or "",
-			PlaceholderColor3 = THEME.Muted,
+			PlaceholderColor3 = THEME.Subtle,
 			TextColor3 = THEME.Text,
 			TextSize = 12,
+			TextXAlignment = Enum.TextXAlignment.Left,
 			ClearTextOnFocus = false,
+			ClipsDescendants = true,
+			ZIndex = 3,
 		}, card)
-		addCorner(box, 5)
-		addStroke(box, THEME.Border, 1)
+		addCorner(box, 8)
+		addPadding(box, 0, 10, 0, 10)
+		local boxStroke = addStroke(box, THEME.Hairline, 1, 0.89)
 
 		local proxyBtn = createInstance("TextButton", {
 			Name = "TextboxBtn_" .. key,
 			Size = UDim2.fromScale(1, 1),
 			BackgroundTransparency = 1,
 			Text = "",
-			ZIndex = 0,
+			AutoButtonColor = false,
+			ZIndex = 1,
 		}, card)
+
+		bindCardMotion(card, cardStroke, proxyBtn)
+
+		local isFocused = false
+		box.MouseEnter:Connect(function()
+			if not isFocused then
+				UiKit._tween(box, TWEEN.Hover, { BackgroundColor3 = THEME.InputHover })
+				UiKit._tween(boxStroke, TWEEN.Hover, { Transparency = 0.78 })
+			end
+		end)
+		box.MouseLeave:Connect(function()
+			if not isFocused then
+				UiKit._tween(box, TWEEN.Hover, { BackgroundColor3 = THEME.Input })
+				UiKit._tween(boxStroke, TWEEN.Hover, { Transparency = 0.89 })
+			end
+		end)
+
+		box.Focused:Connect(function()
+			isFocused = true
+			UiKit._tween(box, TWEEN.Hover, { BackgroundColor3 = THEME.InputHover })
+			UiKit._tween(boxStroke, TWEEN.Hover, {
+				Color = THEME.Primary,
+				Transparency = 0.2,
+			})
+		end)
 
 		proxyBtn.MouseButton1Click:Connect(function()
 			pcall(function()
@@ -683,6 +1218,12 @@ function UiKit.createBuilder(page)
 			UiKit.setConfig(key, box.Text, false)
 		end)
 		box.FocusLost:Connect(function()
+			isFocused = false
+			UiKit._tween(box, TWEEN.Hover, { BackgroundColor3 = THEME.Input })
+			UiKit._tween(boxStroke, TWEEN.Hover, {
+				Color = THEME.Hairline,
+				Transparency = 0.89,
+			})
 			UiKit.setConfig(key, box.Text, false)
 		end)
 
@@ -693,21 +1234,49 @@ function UiKit.createBuilder(page)
 		if finished then
 			return builder
 		end
-		local card = makeCard(desc and 48 or 42)
-		makeTitleAndDesc(card, label, desc, 108)
+		local hasDesc = (desc ~= nil and desc ~= "")
+		local card, cardStroke = makeCard(hasDesc and 58 or 48, "Button_" .. label)
+		makeTitleAndDesc(card, label, desc, 118)
 
 		local actionBtn = createInstance("TextButton", {
 			Name = "ActionBtn_" .. label,
-			Size = UDim2.fromOffset(84, 26),
-			Position = UDim2.new(1, -96, 0.5, -13),
-			BackgroundColor3 = THEME.Primary,
+			Size = UDim2.fromOffset(92, 30),
+			Position = UDim2.new(1, -108, 0.5, -15),
+			BackgroundColor3 = Color3.new(1, 1, 1),
+			BorderSizePixel = 0,
 			Font = THEME.FontBold,
 			Text = "Run",
-			TextColor3 = THEME.Text,
+			TextColor3 = Color3.fromRGB(255, 255, 255),
+			TextStrokeColor3 = Color3.fromRGB(16, 20, 42),
+			TextStrokeTransparency = 0.78,
 			TextSize = 12,
-			AutoButtonColor = true,
+			AutoButtonColor = false,
+			ZIndex = 3,
 		}, card)
-		addCorner(actionBtn, 5)
+		addCorner(actionBtn, 8)
+		UiKit._makeAccentGradient(actionBtn, 20)
+		local btnStroke = addStroke(actionBtn, THEME.Hairline, 1, 0.76)
+
+		local btnScale = createInstance("UIScale", {
+			Scale = 1,
+		}, actionBtn)
+
+		bindCardMotion(card, cardStroke, card)
+
+		actionBtn.MouseEnter:Connect(function()
+			UiKit._tween(btnScale, TWEEN.Hover, { Scale = 1.03 })
+			UiKit._tween(btnStroke, TWEEN.Hover, { Transparency = 0.52 })
+		end)
+		actionBtn.MouseLeave:Connect(function()
+			UiKit._tween(btnScale, TWEEN.Hover, { Scale = 1 })
+			UiKit._tween(btnStroke, TWEEN.Hover, { Transparency = 0.76 })
+		end)
+		actionBtn.MouseButton1Down:Connect(function()
+			UiKit._tween(btnScale, TWEEN.Fast, { Scale = 0.95 })
+		end)
+		actionBtn.MouseButton1Up:Connect(function()
+			UiKit._tween(btnScale, TWEEN.Spring, { Scale = 1.02 })
+		end)
 
 		UiKit._buttons[label] = actionBtn
 
@@ -728,57 +1297,116 @@ function UiKit.createBuilder(page)
 	return builder
 end
 
-local function createTabPage(key, label, layoutOrder)
+function UiKit._createTabPage(key, label, layoutOrder)
 	local THEME = UiKit.THEME
+	local TWEEN = UiKit._TWEEN
 
 	local tabBtn = createInstance("TextButton", {
 		Name = "Tab_" .. key,
-		Size = UDim2.new(1, 0, 0, 34),
-		BackgroundColor3 = THEME.Sidebar,
+		Size = UDim2.new(1, 0, 0, 38),
+		BackgroundColor3 = THEME.TabHover,
+		BackgroundTransparency = 1,
 		BorderSizePixel = 0,
-		Font = THEME.FontBold,
-		Text = "   " .. label,
-		TextColor3 = THEME.Muted,
-		TextSize = 12,
-		TextXAlignment = Enum.TextXAlignment.Left,
+		Text = "",
 		LayoutOrder = layoutOrder,
 		AutoButtonColor = false,
+		ClipsDescendants = true,
 	}, UiKit._sidebarList)
-	addCorner(tabBtn, 6)
+	addCorner(tabBtn, 10)
+	local tabStroke = addStroke(tabBtn, THEME.Hairline, 1, 1)
 
 	local indicator = createInstance("Frame", {
 		Name = "Indicator",
-		Size = UDim2.new(0, 3, 0, 18),
-		Position = UDim2.new(0, 2, 0.5, -9),
-		BackgroundColor3 = THEME.Secondary,
+		Size = UDim2.fromOffset(6, 6),
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.new(0, 15, 0.5, 0),
+		BackgroundColor3 = Color3.new(1, 1, 1),
+		BackgroundTransparency = 0,
 		BorderSizePixel = 0,
 		Visible = false,
+		ZIndex = 3,
 	}, tabBtn)
-	addCorner(indicator, 2)
+	addCorner(indicator, 99)
+	UiKit._makeAccentGradient(indicator, 45)
+
+	local underline = createInstance("Frame", {
+		Name = "Underline",
+		Size = UDim2.new(1, -24, 0, 2),
+		Position = UDim2.new(0, 12, 1, -2),
+		BackgroundColor3 = Color3.new(1, 1, 1),
+		BackgroundTransparency = 0.15,
+		BorderSizePixel = 0,
+		Visible = false,
+		ZIndex = 3,
+	}, tabBtn)
+	addCorner(underline, 99)
+	UiKit._makeAccentGradient(underline, 0)
+
+	local tabLabel = createInstance("TextLabel", {
+		Name = "TabLabel",
+		Size = UDim2.new(1, -32, 1, 0),
+		Position = UDim2.fromOffset(14, 0),
+		BackgroundTransparency = 1,
+		Font = THEME.Font,
+		Text = label,
+		TextColor3 = THEME.Muted,
+		TextSize = 13,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		ZIndex = 3,
+	}, tabBtn)
 
 	local page = createInstance("ScrollingFrame", {
 		Name = "Page_" .. key,
 		Size = UDim2.fromScale(1, 1),
 		BackgroundTransparency = 1,
 		BorderSizePixel = 0,
-		ScrollBarThickness = 4,
+		ScrollBarThickness = 3,
 		ScrollBarImageColor3 = THEME.Primary,
+		ScrollBarImageTransparency = 0.45,
 		CanvasSize = UDim2.fromOffset(0, 0),
 		AutomaticCanvasSize = Enum.AutomaticSize.Y,
 		Visible = false,
 	}, UiKit._pagesContainer)
-	addPadding(page, 10, 12, 12, 12)
+	addPadding(page, 18, 20, 20, 20)
 
 	createInstance("UIListLayout", {
 		SortOrder = Enum.SortOrder.LayoutOrder,
 		Padding = UDim.new(0, 8),
 	}, page)
 
-	UiKit._tabs[key] = {
+	local tabData = {
 		button = tabBtn,
+		label = tabLabel,
+		stroke = tabStroke,
 		indicator = indicator,
+		underline = underline,
 		page = page,
+		active = false,
 	}
+
+	tabBtn.MouseEnter:Connect(function()
+		if not tabData.active then
+			UiKit._tween(tabBtn, TWEEN.Hover, {
+				BackgroundColor3 = THEME.TabHover,
+				BackgroundTransparency = 0.25,
+			})
+			UiKit._tween(tabLabel, TWEEN.Hover, {
+				TextColor3 = THEME.TextSoft,
+			})
+		end
+	end)
+	tabBtn.MouseLeave:Connect(function()
+		if not tabData.active then
+			UiKit._tween(tabBtn, TWEEN.Hover, {
+				BackgroundTransparency = 1,
+			})
+			UiKit._tween(tabLabel, TWEEN.Hover, {
+				TextColor3 = THEME.Muted,
+			})
+		end
+	end)
+
+	UiKit._tabs[key] = tabData
 	UiKit._pages[key] = page
 
 	tabBtn.MouseButton1Click:Connect(function()
@@ -788,9 +1416,21 @@ local function createTabPage(key, label, layoutOrder)
 	return page
 end
 
+function UiKit._playOpenAnimation()
+	if UiKit._windowScale == nil then
+		return
+	end
+	UiKit._windowScale.Scale = 0.965
+	UiKit._tween(UiKit._windowScale, UiKit._TWEEN.Open, {
+		Scale = 1,
+	})
+end
+
 function UiKit.init(parent, tabDefs)
 	local THEME = UiKit.THEME
+	local TWEEN = UiKit._TWEEN
 
+	UiKit._clearConns()
 	if UiKit._gui then
 		UiKit._gui:Destroy()
 	end
@@ -798,9 +1438,10 @@ function UiKit.init(parent, tabDefs)
 	UiKit._tabs = {}
 	UiKit._pages = {}
 	UiKit._widgetUpdaters = {}
+	UiKit._onCloseCallback = nil
 
 	local targetParent = parent
-	if not targetParent and Players.LocalPlayer then
+	if not targetParent and Players and Players.LocalPlayer then
 		targetParent = Players.LocalPlayer:FindFirstChildOfClass("PlayerGui")
 	end
 
@@ -814,112 +1455,397 @@ function UiKit.init(parent, tabDefs)
 
 	local window = createInstance("Frame", {
 		Name = "Window",
-		Size = UDim2.fromOffset(660, 470),
+		Size = UDim2.fromOffset(720, 500),
 		Position = UDim2.fromScale(0.5, 0.5),
 		AnchorPoint = Vector2.new(0.5, 0.5),
 		BackgroundColor3 = THEME.Bg,
 		BorderSizePixel = 0,
 		ClipsDescendants = true,
 	}, gui)
-	addCorner(window, 10)
-	addStroke(window, THEME.Border, 1)
+	addCorner(window, 14)
 
+	local windowStroke = addStroke(window, THEME.Hairline, 1, 0.86)
+	createInstance("UIGradient", {
+		Color = ColorSequence.new({
+			ColorSequenceKeypoint.new(0, THEME.Primary),
+			ColorSequenceKeypoint.new(0.35, THEME.Secondary),
+			ColorSequenceKeypoint.new(0.65, THEME.Hairline),
+			ColorSequenceKeypoint.new(1, THEME.Hairline),
+		}),
+		Transparency = NumberSequence.new({
+			NumberSequenceKeypoint.new(0, 0.45),
+			NumberSequenceKeypoint.new(0.45, 0.88),
+			NumberSequenceKeypoint.new(1, 0.92),
+		}),
+		Rotation = 90,
+	}, windowStroke)
+
+	local windowScale = createInstance("UIScale", {
+		Scale = 1,
+	}, window)
+
+	-- Soft radial accent glow behind the header (layered translucent ellipses, pure Instance.new)
+	local glowLayer = createInstance("Frame", {
+		Name = "HeaderGlowLayer",
+		Size = UDim2.new(1, 0, 0, 120),
+		Position = UDim2.fromOffset(0, 0),
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		ClipsDescendants = true,
+		ZIndex = 1,
+	}, window)
+
+	local glowOuter = createInstance("Frame", {
+		Name = "GlowOuter",
+		Size = UDim2.fromOffset(440, 144),
+		Position = UDim2.new(0.24, -220, 0, -96),
+		BackgroundColor3 = Color3.new(1, 1, 1),
+		BackgroundTransparency = 0.93,
+		BorderSizePixel = 0,
+		ZIndex = 1,
+	}, glowLayer)
+	addCorner(glowOuter, 999)
+	UiKit._makeAccentGradient(glowOuter, 12)
+
+	local glowMid = createInstance("Frame", {
+		Name = "GlowMid",
+		Size = UDim2.fromOffset(280, 100),
+		Position = UDim2.new(0.28, -140, 0, -68),
+		BackgroundColor3 = Color3.new(1, 1, 1),
+		BackgroundTransparency = 0.92,
+		BorderSizePixel = 0,
+		ZIndex = 1,
+	}, glowLayer)
+	addCorner(glowMid, 999)
+	UiKit._makeAccentGradient(glowMid, 18)
+
+	local glowCore = createInstance("Frame", {
+		Name = "GlowCore",
+		Size = UDim2.fromOffset(170, 64),
+		Position = UDim2.new(0.32, -85, 0, -44),
+		BackgroundColor3 = THEME.Secondary,
+		BackgroundTransparency = 0.94,
+		BorderSizePixel = 0,
+		ZIndex = 1,
+	}, glowLayer)
+	addCorner(glowCore, 999)
+
+	-- Subtle 1px top accent shimmer
 	local topLine = createInstance("Frame", {
 		Name = "TopGradientLine",
-		Size = UDim2.new(1, 0, 0, 3),
+		Size = UDim2.new(1, 0, 0, 1),
 		Position = UDim2.fromOffset(0, 0),
 		BackgroundColor3 = Color3.new(1, 1, 1),
 		BorderSizePixel = 0,
-		ZIndex = 3,
+		ZIndex = 6,
 	}, window)
 	createInstance("UIGradient", {
 		Color = ColorSequence.new(THEME.Primary, THEME.Secondary),
+		Transparency = NumberSequence.new({
+			NumberSequenceKeypoint.new(0, 0.85),
+			NumberSequenceKeypoint.new(0.25, 0.15),
+			NumberSequenceKeypoint.new(0.65, 0.15),
+			NumberSequenceKeypoint.new(1, 0.85),
+		}),
 	}, topLine)
 
+	-- Header bar
 	local header = createInstance("Frame", {
 		Name = "Header",
-		Size = UDim2.new(1, 0, 0, 42),
-		Position = UDim2.fromOffset(0, 3),
+		Size = UDim2.new(1, 0, 0, 54),
+		Position = UDim2.fromOffset(0, 0),
 		BackgroundColor3 = THEME.Header,
+		BackgroundTransparency = 0.35,
 		BorderSizePixel = 0,
+		ZIndex = 3,
 	}, window)
+
+	createInstance("Frame", {
+		Name = "HeaderDivider",
+		Size = UDim2.new(1, 0, 0, 1),
+		Position = UDim2.new(0, 0, 1, -1),
+		BackgroundColor3 = THEME.Hairline,
+		BackgroundTransparency = 0.92,
+		BorderSizePixel = 0,
+		ZIndex = 4,
+	}, header)
+
+	-- Brand emblem
+	local brandMark = createInstance("Frame", {
+		Name = "BrandMark",
+		Size = UDim2.fromOffset(24, 24),
+		Position = UDim2.new(0, 20, 0.5, -12),
+		BackgroundColor3 = Color3.new(1, 1, 1),
+		BorderSizePixel = 0,
+		ZIndex = 4,
+	}, header)
+	addCorner(brandMark, 7)
+	UiKit._makeAccentGradient(brandMark, 45)
+	addStroke(brandMark, THEME.Hairline, 1, 0.72)
+
+	local brandInner = createInstance("Frame", {
+		Name = "BrandGlyph",
+		Size = UDim2.fromOffset(8, 8),
+		Position = UDim2.fromScale(0.5, 0.5),
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		BackgroundColor3 = THEME.Bg,
+		BorderSizePixel = 0,
+		Rotation = 45,
+		ZIndex = 5,
+	}, brandMark)
+	addCorner(brandInner, 2)
+
+	local verStr = tostring(VERSION or "")
+	local titleText = "RIVALS KIT"
+	if verStr ~= "" and verStr ~= "v1.2.0" then
+		titleText = "RIVALS KIT  " .. verStr
+	end
 
 	createInstance("TextLabel", {
 		Name = "Title",
-		Size = UDim2.new(0, 320, 1, 0),
-		Position = UDim2.fromOffset(14, 0),
+		Size = UDim2.fromOffset(240, 22),
+		Position = UDim2.new(0, 54, 0.5, -11),
 		BackgroundTransparency = 1,
 		Font = THEME.FontBold,
-		Text = "RIVALS KIT  " .. VERSION,
+		Text = titleText,
 		TextColor3 = THEME.Text,
-		TextSize = 15,
+		TextSize = 14,
 		TextXAlignment = Enum.TextXAlignment.Left,
+		ZIndex = 4,
 	}, header)
 
-	createInstance("TextLabel", {
-		Name = "Hint",
-		Size = UDim2.fromOffset(120, 20),
-		Position = UDim2.new(1, -236, 0.5, -10),
+	-- Live status pill (StatusLabel-compatible)
+	local statusPill = createInstance("Frame", {
+		Name = "StatusPill",
+		Size = UDim2.fromOffset(78, 24),
+		Position = UDim2.new(1, -214, 0.5, -12),
+		BackgroundColor3 = THEME.Card,
+		BackgroundTransparency = 0.2,
+		BorderSizePixel = 0,
+		ZIndex = 4,
+	}, header)
+	addCorner(statusPill, 99)
+	addStroke(statusPill, THEME.Hairline, 1, 0.90)
+
+	local statusDot = createInstance("Frame", {
+		Name = "StatusDot",
+		Size = UDim2.fromOffset(6, 6),
+		Position = UDim2.new(0, 10, 0.5, -3),
+		BackgroundColor3 = THEME.Success,
+		BorderSizePixel = 0,
+		ZIndex = 5,
+	}, statusPill)
+	addCorner(statusDot, 99)
+
+	local statusLabel = createInstance("TextLabel", {
+		Name = "StatusLabel",
+		Size = UDim2.new(1, -24, 1, 0),
+		Position = UDim2.fromOffset(20, 0),
 		BackgroundTransparency = 1,
+		Font = THEME.Font,
+		Text = "Ready",
+		TextColor3 = THEME.TextSoft,
+		TextSize = 11,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		ZIndex = 5,
+	}, statusPill)
+
+	-- Keybind keycap chip
+	local hintLabel = createInstance("TextLabel", {
+		Name = "Hint",
+		Size = UDim2.fromOffset(68, 24),
+		Position = UDim2.new(1, -126, 0.5, -12),
+		BackgroundColor3 = THEME.Input,
+		BackgroundTransparency = 0.15,
+		BorderSizePixel = 0,
 		Font = THEME.FontMono,
-		Text = "RShift toggle",
+		Text = "RShift",
 		TextColor3 = THEME.Muted,
 		TextSize = 11,
-		TextXAlignment = Enum.TextXAlignment.Right,
+		TextXAlignment = Enum.TextXAlignment.Center,
+		ZIndex = 4,
 	}, header)
+	addCorner(hintLabel, 7)
+	addStroke(hintLabel, THEME.Hairline, 1, 0.90)
 
+	-- Close button with geometric crisp X
 	local closeBtn = createInstance("TextButton", {
 		Name = "CloseButton",
-		Size = UDim2.fromOffset(26, 26),
-		Position = UDim2.new(1, -36, 0.5, -13),
+		Size = UDim2.fromOffset(28, 28),
+		Position = UDim2.new(1, -48, 0.5, -14),
 		BackgroundColor3 = THEME.Card,
+		BackgroundTransparency = 0.25,
+		BorderSizePixel = 0,
 		Font = THEME.FontBold,
-		Text = "X",
+		Text = "",
 		TextColor3 = THEME.Muted,
 		TextSize = 12,
-		AutoButtonColor = true,
+		AutoButtonColor = false,
+		ZIndex = 5,
 	}, header)
-	addCorner(closeBtn, 6)
+	addCorner(closeBtn, 8)
+	local closeStroke = addStroke(closeBtn, THEME.Hairline, 1, 0.90)
+
+	local closeBarA = createInstance("Frame", {
+		Name = "BarA",
+		Size = UDim2.fromOffset(11, 2),
+		Position = UDim2.fromScale(0.5, 0.5),
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		BackgroundColor3 = THEME.Muted,
+		BorderSizePixel = 0,
+		Rotation = 45,
+		ZIndex = 6,
+	}, closeBtn)
+	addCorner(closeBarA, 2)
+
+	local closeBarB = createInstance("Frame", {
+		Name = "BarB",
+		Size = UDim2.fromOffset(11, 2),
+		Position = UDim2.fromScale(0.5, 0.5),
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		BackgroundColor3 = THEME.Muted,
+		BorderSizePixel = 0,
+		Rotation = -45,
+		ZIndex = 6,
+	}, closeBtn)
+	addCorner(closeBarB, 2)
+
+	closeBtn.MouseEnter:Connect(function()
+		UiKit._tween(closeBtn, TWEEN.Hover, {
+			BackgroundColor3 = THEME.DangerBg,
+			BackgroundTransparency = 0,
+		})
+		UiKit._tween(closeStroke, TWEEN.Hover, {
+			Color = THEME.Danger,
+			Transparency = 0.45,
+		})
+		UiKit._tween(closeBarA, TWEEN.Hover, { BackgroundColor3 = THEME.Danger })
+		UiKit._tween(closeBarB, TWEEN.Hover, { BackgroundColor3 = THEME.Danger })
+	end)
+	closeBtn.MouseLeave:Connect(function()
+		UiKit._tween(closeBtn, TWEEN.Hover, {
+			BackgroundColor3 = THEME.Card,
+			BackgroundTransparency = 0.25,
+		})
+		UiKit._tween(closeStroke, TWEEN.Hover, {
+			Color = THEME.Hairline,
+			Transparency = 0.90,
+		})
+		UiKit._tween(closeBarA, TWEEN.Hover, { BackgroundColor3 = THEME.Muted })
+		UiKit._tween(closeBarB, TWEEN.Hover, { BackgroundColor3 = THEME.Muted })
+	end)
 	closeBtn.MouseButton1Click:Connect(function()
 		gui.Enabled = false
+		if UiKit._onCloseCallback then
+			UiKit._onCloseCallback(false)
+		end
 	end)
 
+	-- Body split: Sidebar + Pages
 	local body = createInstance("Frame", {
 		Name = "Body",
-		Size = UDim2.new(1, 0, 1, -45),
-		Position = UDim2.fromOffset(0, 45),
+		Size = UDim2.new(1, 0, 1, -54),
+		Position = UDim2.fromOffset(0, 54),
 		BackgroundColor3 = THEME.Panel,
 		BorderSizePixel = 0,
+		ZIndex = 2,
 	}, window)
 
 	local sidebar = createInstance("Frame", {
 		Name = "Sidebar",
-		Size = UDim2.new(0, 152, 1, 0),
+		Size = UDim2.new(0, 176, 1, 0),
 		BackgroundColor3 = THEME.Sidebar,
 		BorderSizePixel = 0,
+		ZIndex = 2,
 	}, body)
-	addPadding(sidebar, 10, 8, 10, 8)
+
+	createInstance("Frame", {
+		Name = "SidebarDivider",
+		Size = UDim2.new(0, 1, 1, 0),
+		Position = UDim2.new(1, -1, 0, 0),
+		BackgroundColor3 = THEME.Hairline,
+		BackgroundTransparency = 0.92,
+		BorderSizePixel = 0,
+		ZIndex = 3,
+	}, sidebar)
+
+	local navHeader = createInstance("TextLabel", {
+		Name = "NavHeader",
+		Size = UDim2.new(1, -32, 0, 14),
+		Position = UDim2.fromOffset(18, 18),
+		BackgroundTransparency = 1,
+		Font = THEME.FontBold,
+		Text = UiKit._letterSpace("Control"),
+		TextColor3 = THEME.Subtle,
+		TextSize = 10,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		ZIndex = 3,
+	}, sidebar)
+	navHeader.Visible = true
+
+	local sidebarList = createInstance("Frame", {
+		Name = "SidebarList",
+		Size = UDim2.new(1, 0, 1, -86),
+		Position = UDim2.fromOffset(0, 38),
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		ZIndex = 3,
+	}, sidebar)
+	addPadding(sidebarList, 4, 12, 12, 12)
 	createInstance("UIListLayout", {
 		SortOrder = Enum.SortOrder.LayoutOrder,
 		Padding = UDim.new(0, 6),
+	}, sidebarList)
+
+	-- Sidebar footer micro-hint
+	local sidebarFooter = createInstance("Frame", {
+		Name = "SidebarFooter",
+		Size = UDim2.new(1, -24, 0, 36),
+		Position = UDim2.new(0, 12, 1, -46),
+		BackgroundColor3 = THEME.Card,
+		BackgroundTransparency = 0.45,
+		BorderSizePixel = 0,
+		ZIndex = 3,
 	}, sidebar)
+	addCorner(sidebarFooter, 9)
+	addStroke(sidebarFooter, THEME.Hairline, 1, 0.92)
+
+	createInstance("TextLabel", {
+		Name = "FooterHint",
+		Size = UDim2.fromScale(1, 1),
+		BackgroundTransparency = 1,
+		Font = THEME.FontMono,
+		Text = "ESC hide  |  Drag top",
+		TextColor3 = THEME.Subtle,
+		TextSize = 10,
+		TextXAlignment = Enum.TextXAlignment.Center,
+		ZIndex = 4,
+	}, sidebarFooter)
 
 	local pagesContainer = createInstance("Frame", {
 		Name = "Pages",
-		Size = UDim2.new(1, -152, 1, 0),
-		Position = UDim2.fromOffset(152, 0),
+		Size = UDim2.new(1, -176, 1, 0),
+		Position = UDim2.fromOffset(176, 0),
 		BackgroundTransparency = 1,
 		BorderSizePixel = 0,
+		ZIndex = 2,
 	}, body)
 
 	UiKit._gui = gui
 	UiKit._window = window
+	UiKit._windowScale = windowScale
 	UiKit._header = header
-	UiKit._sidebarList = sidebar
+	UiKit._statusLabel = statusLabel
+	UiKit._statusDot = statusDot
+	UiKit._sidebarList = sidebarList
 	UiKit._pagesContainer = pagesContainer
 
+	gui.Destroying:Connect(function()
+		UiKit._clearConns()
+	end)
+
 	for i, def in ipairs(tabDefs) do
-		UiKit._pages[def.key] = createTabPage(def.key, def.label, i)
+		UiKit._pages[def.key] = UiKit._createTabPage(def.key, def.label, i)
 	end
 
 	if tabDefs[1] then
@@ -948,9 +1874,16 @@ function InputKit.init(gui, window, header, onToggle)
 
 	local function setGuiVisible(visible)
 		gui.Enabled = visible
+		if visible and UiKit._window == window then
+			UiKit._playOpenAnimation()
+		end
 		if onToggle then
 			onToggle(visible)
 		end
+	end
+
+	if UiKit._gui == gui then
+		UiKit._onCloseCallback = onToggle
 	end
 
 	local function updateWindowPosition(pointerPos)
@@ -1683,6 +2616,7 @@ end
 -- Shared targeting helpers
 ----------------------------------------------------------------------
 local AIM_KEYS = {
+	always = true,
 	rmb = Enum.UserInputType.MouseButton2,
 	lmb = Enum.UserInputType.MouseButton1,
 	e = Enum.KeyCode.E,
@@ -1694,6 +2628,9 @@ local AIM_KEYS = {
 local aimToggle = false
 
 local function aimInputDown()
+	if cfg.aim_key == "always" then
+		return true
+	end
 	local key = AIM_KEYS[cfg.aim_key] or AIM_KEYS.rmb
 	local ok, down = pcall(function()
 		if key.EnumType == Enum.UserInputType then
@@ -2035,6 +2972,80 @@ local SHOT_REMOTES = {
 	Melee = true,
 }
 
+local SHOOT_WORDS = { "shoot", "fire", "bullet", "gun", "shot", "damage", "attack", "swing", "throw", "melee", "cast" }
+
+local function isShootRemoteName(name)
+	if type(name) ~= "string" then
+		return false
+	end
+	if SHOT_REMOTES[name] == true then
+		return true
+	end
+	local lower = string.lower(name)
+	for _, word in ipairs(SHOOT_WORDS) do
+		if string.find(lower, word, 1, true) ~= nil then
+			return true
+		end
+	end
+	return false
+end
+
+-- Blunt remote rewrite: every Vector3 becomes the target position, every
+-- CFrame points at it, every Ray starts on it. Same approach as the public
+-- Rivals silent-aim scripts; only called for shoot-named remotes.
+local function rewriteShotArgsBlunt(...)
+	local args = table.pack(...)
+	local target = silentState.targetPos
+	if target == nil then
+		return nil
+	end
+	local changedAny = false
+	for index = 1, args.n do
+		local value = args[index]
+		local kind = typeof(value)
+		if kind == "Vector3" then
+			args[index] = target
+			changedAny = true
+		elseif kind == "CFrame" then
+			args[index] = CFrame.new(target)
+			changedAny = true
+		elseif kind == "Ray" then
+			args[index] = Ray.new(target, value.Direction)
+			changedAny = true
+		elseif kind == "table" then
+			local ok, copy = pcall(function()
+				local changed = false
+				local result = {}
+				for k, v in pairs(value) do
+					local vk = typeof(v)
+					if vk == "Vector3" then
+						result[k] = target
+						changed = true
+					elseif vk == "CFrame" then
+						result[k] = CFrame.new(target)
+						changed = true
+					else
+						result[k] = v
+					end
+				end
+				if not changed then
+					return nil
+				end
+				return result
+			end)
+			if ok and copy ~= nil then
+				args[index] = copy
+				changedAny = true
+			end
+		end
+	end
+	if not changedAny then
+		return nil
+	end
+	noteRedirect("remote-shot")
+	return args
+end
+
 -- rewrite shot arguments fired at the server (origin/direction/ray/mouse target)
 local function rewriteValue(value, ctx, depth)
 	local kind = typeof(value)
@@ -2270,8 +3281,8 @@ local function namecallHook(self, ...)
 			if len > 0.1 then
 				-- Rivals casts from the gun muzzle, so "starts near the camera" gets
 				-- a generous radius; otherwise accept anything aimed near our look.
-				local fromCam = (origin - camPos).Magnitude < 16
-				if fromCam or (direction / len):Dot(look) > 0.35 then
+				local fromCam = (origin - camPos).Magnitude < 60
+				if fromCam or (direction / len):Dot(look) > 0 then
 					local unit = aimedUnit(origin, "Raycast")
 					if unit ~= nil then
 						return true, oldNamecallRef(self, origin, unit * len, params)
@@ -2283,7 +3294,7 @@ local function namecallHook(self, ...)
 		local ray = ...
 		if typeof(ray) == "Ray" and camPos ~= nil and look ~= nil then
 			local len = ray.Direction.Magnitude
-			if len > 0.1 and (ray.Origin - camPos).Magnitude < 16 and (ray.Direction / len):Dot(look) > 0.35 then
+			if len > 0.1 and (ray.Origin - camPos).Magnitude < 60 and (ray.Direction / len):Dot(look) > 0 then
 				local unit = aimedUnit(ray.Origin, method)
 				if unit ~= nil then
 					return true, oldNamecallRef(self, Ray.new(ray.Origin, unit * len), select(2, ...))
@@ -2291,22 +3302,21 @@ local function namecallHook(self, ...)
 			end
 		end
 	elseif method == "FireServer" or method == "InvokeServer" then
-		-- cached trigger state from the script thread; no polling in a hook
-		if silentState.lmbDown then
+		-- Shoot remotes get every shot vector replaced with the target head
+		-- position, the pattern known to land hits in Rivals. No trigger gate.
+		if silentState.targetPos ~= nil then
 			local okName, remoteName = pcall(function()
 				return self.Name
 			end)
-			if not okName then
-				remoteName = "?"
-			end
-			local loose = SHOT_REMOTES[remoteName] == true
-			local rewritten = rewriteShotArgs("remote:" .. tostring(remoteName), loose, ...)
-			if rewritten ~= nil then
-				if not loggedRemotes[self] then
-					loggedRemotes[self] = true
-					pendingRemoteName = tostring(remoteName)
+			if okName and isShootRemoteName(remoteName) then
+				local rewritten = rewriteShotArgsBlunt(...)
+				if rewritten ~= nil then
+					if not loggedRemotes[self] then
+						loggedRemotes[self] = true
+						pendingRemoteName = tostring(remoteName)
+					end
+					return true, oldNamecallRef(self, table.unpack(rewritten, 1, rewritten.n))
 				end
-				return true, oldNamecallRef(self, table.unpack(rewritten, 1, rewritten.n))
 			end
 		end
 	end
@@ -2622,6 +3632,60 @@ local function updateAim(camera, center, dt)
 		return
 	end
 
+	local smooth = math.max(tonumber(cfg.aim_smooth) or 12, 0.5)
+
+	-- First person: the game keeps ownership of the camera in its own frame
+	-- step, so CFrame writes get overwritten. Move the real mouse toward the
+	-- target instead; the game's camera follows the mouse natively.
+	local localCharacter = LocalPlayer.Character
+	local localHead = localCharacter and localCharacter:FindFirstChild("Head")
+	local firstPerson = false
+	if localHead ~= nil and (camera.CFrame.Position - localHead.Position).Magnitude < 1.5 then
+		firstPerson = true
+	end
+	local okBehavior, behavior = pcall(function()
+		return UserInputService.MouseBehavior
+	end)
+	if okBehavior and behavior == Enum.MouseBehavior.LockCenter then
+		firstPerson = true
+	end
+
+	if firstPerson and canMoveMouse then
+		local point, onScreen = camera:WorldToViewportPoint(target)
+		if point.Z <= 0 or not onScreen then
+			return
+		end
+		local okLoc, mouseLoc = pcall(function()
+			return UserInputService:GetMouseLocation()
+		end)
+		if not okLoc or mouseLoc == nil then
+			mouseLoc = center
+		end
+		local dx = point.X - mouseLoc.X
+		local dy = point.Y - mouseLoc.Y
+		if math.abs(dx) <= 1 and math.abs(dy) <= 1 then
+			return
+		end
+		local gain = math.clamp(14 / smooth, 0.35, 1.25) * 0.5
+		local stepX = dx * gain
+		local stepY = dy * gain
+		local cap = 90
+		if stepX > cap then
+			stepX = cap
+		elseif stepX < -cap then
+			stepX = -cap
+		end
+		if stepY > cap then
+			stepY = cap
+		elseif stepY < -cap then
+			stepY = -cap
+		end
+		pcall(function()
+			moveMouseFn(stepX, stepY)
+		end)
+		return
+	end
+
 	local currentDir = camera.CFrame.LookVector
 	local desiredDir = offset.Unit
 	local dot = math.clamp(currentDir:Dot(desiredDir), -1, 1)
@@ -2631,7 +3695,6 @@ local function updateAim(camera, center, dt)
 		return
 	end
 
-	local smooth = math.max(tonumber(cfg.aim_smooth) or 12, 0.5)
 	local ease = 1 - math.exp(-smooth * dt)
 
 	-- if the player is actively moving the mouse, ease off so aim never fights input
@@ -2988,7 +4051,7 @@ UiKit.createBuilder(pages.visuals)
 UiKit.createBuilder(pages.aim)
 	.section("Aim assist")
 	.toggle("aim", "Aim assist", "Ease the camera onto the nearest target")
-	.dropdown("aim_key", "Aim key", { "rmb", "lmb", "e", "q", "shift", "caps" }, "Hold or toggle button")
+	.dropdown("aim_key", "Aim key", { "rmb", "lmb", "e", "q", "shift", "caps", "always" }, "Hold or toggle button, or always on")
 	.dropdown("aim_mode", "Aim mode", { "hold", "toggle" }, "How the aim key engages")
 	.slider("aim_fov", "Aim FOV", 20, 400, 5, "Pixel radius for aim target search")
 	.slider("aim_smooth", "Smoothing", 1, 30, 1, "Higher eases faster")
@@ -3176,26 +4239,7 @@ local function catchProjectiles(camera)
 end
 
 local camState = { fixed = true, changedFrames = 0 }
-
-RunService:BindToRenderStep("RivalsKitCamera", Enum.RenderPriority.Camera.Value + 1, function(dt)
-	local camera = Workspace.CurrentCamera
-	if camera == nil then
-		return
-	end
-	local stepDt = tonumber(dt) or (1 / 60)
-	local viewport = camera.ViewportSize
-	local center = Vector2.new(viewport.X / 2, viewport.Y / 2)
-	CamGuard.snapshot(camera)
-	updateSilent(camera, center)
-	-- silent path must leave the camera untouched; checked before the opt-in aim assist runs
-	camState.fixed = CamGuard.unchanged(camera, 1e-4)
-	if not camState.fixed then
-		camState.changedFrames = camState.changedFrames + 1
-	end
-	updateAim(camera, center, stepDt)
-	pcall(runInputAssist, camera, center)
-	pcall(catchProjectiles, camera)
-end)
+local frameErrors = 0
 
 renderConn = RunService.RenderStepped:Connect(function(dt)
 	local camera = Workspace.CurrentCamera
@@ -3205,6 +4249,26 @@ renderConn = RunService.RenderStepped:Connect(function(dt)
 	local stepDt = tonumber(dt) or (1 / 60)
 	local viewport = camera.ViewportSize
 	local center = Vector2.new(viewport.X / 2, viewport.Y / 2)
+
+	-- Camera + aim run in RenderStepped, the same thread public Rivals
+	-- scripts use, so the game's camera has already settled this frame.
+	-- Guarded per frame so one bad call can never freeze targeting.
+	local okStep, stepErr = pcall(function()
+		CamGuard.snapshot(camera)
+		updateSilent(camera, center)
+		-- silent path must leave the camera untouched; checked before aim assist runs
+		camState.fixed = CamGuard.unchanged(camera, 1e-4)
+		if not camState.fixed then
+			camState.changedFrames = camState.changedFrames + 1
+		end
+		updateAim(camera, center, stepDt)
+		pcall(runInputAssist, camera, center)
+		pcall(catchProjectiles, camera)
+	end)
+	if not okStep and frameErrors < 5 then
+		frameErrors = frameErrors + 1
+		log("warn", "frame step: " .. tostring(stepErr))
+	end
 
 	updateEsp(camera)
 
