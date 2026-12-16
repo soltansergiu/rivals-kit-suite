@@ -1,9 +1,9 @@
 -- RIVALS KIT :: control deck
--- Version v1.2.1
+-- Version 1.2.2
 -- Menu: RightShift  |  ESP boxes, aim assist, silent aim, click scanner
 -- Pure ScreenGui overlay + render kit boxes. No Drawing required.
 
-local VERSION = "v1.2.1"
+local VERSION = "v1.2.2"
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -69,7 +69,7 @@ local DEFAULTS = {
 	aim_fov = 180,
 	aim_smooth = 30,
 	aim_maxspeed = 1200,
-	aim_prediction = 0.12,
+	aim_prediction = 0.04,
 
 	-- Silent aim
 	silent = true,
@@ -1596,7 +1596,7 @@ function UiKit.init(parent, tabDefs)
 
 	local verStr = tostring(VERSION or "")
 	local titleText = "RIVALS KIT"
-	if verStr ~= "" and verStr ~= "v1.2.1" then
+	if verStr ~= "" and verStr ~= "1.2.2" then
 		titleText = "RIVALS KIT  " .. verStr
 	end
 
@@ -2869,7 +2869,9 @@ local function targetStillValid(part, camera, center)
 		return false
 	end
 	local delta = (Vector2.new(point.X, point.Y) - center).Magnitude
-	if delta > (tonumber(cfg.aim_fov) or 140) + 30 then
+	-- 1.3x the acquire radius: once locked the target survives fast strafes
+	-- and recoil kick instead of being dropped in the middle of a burst.
+	if delta > (tonumber(cfg.aim_fov) or 140) * 1.3 then
 		return false
 	end
 	if truthy(cfg.wallcheck) and not canSee(part) then
@@ -3565,7 +3567,9 @@ local function updateSilent(camera, center)
 	end
 
 	local target = head.Position
-	local prediction = tonumber(cfg.aim_prediction) or 0
+	-- shot lead is independent of the camera assist lead: the shot needs more
+	-- hang time than the view does, so it always uses its own value.
+	local prediction = 0.12
 	if prediction > 0 then
 		local velocity = head.AssemblyLinearVelocity or Vector3.new()
 		target = target + velocity * prediction
@@ -3599,15 +3603,19 @@ local aimPrevDown = false
 local aimDebug = { active = false, target = "-", mode = "-", moving = false }
 
 local function isFirstPerson(camera)
+	-- Only trust the camera actually sitting on the head, or an explicit
+	-- first-person camera mode. MouseBehavior.LockCenter alone is NOT first
+	-- person: Rivals locks the cursor during shooting / ADS in third person
+	-- too, and switching to mouse-move there swings the camera off target.
 	local localCharacter = LocalPlayer.Character
 	local localHead = localCharacter and localCharacter:FindFirstChild("Head")
-	if localHead ~= nil and (camera.CFrame.Position - localHead.Position).Magnitude < 1.5 then
+	if localHead ~= nil and (camera.CFrame.Position - localHead.Position).Magnitude < 2.5 then
 		return true
 	end
-	local okBehavior, behavior = pcall(function()
-		return UserInputService.MouseBehavior
+	local okMode, mode = pcall(function()
+		return LocalPlayer.CameraMode
 	end)
-	return okBehavior and behavior == Enum.MouseBehavior.LockCenter
+	return okMode and mode == Enum.CameraMode.LockFirstPerson
 end
 
 local function updateAim(camera, center, dt)
@@ -3652,7 +3660,7 @@ local function updateAim(camera, center, dt)
 	else
 		targetPart = pickTarget(camera, center)
 		aimLock.part = targetPart
-		aimLock.untilTime = os.clock() + 0.35
+		aimLock.untilTime = os.clock() + 0.6
 	end
 	if targetPart == nil then
 		return
@@ -3690,7 +3698,9 @@ local function updateAim(camera, center, dt)
 		if math.abs(dx) <= 0.75 and math.abs(dy) <= 0.75 then
 			return
 		end
-		local gain = math.clamp(smooth / 20, 0.08, 1)
+		-- capped below 1 so a single frame never slams the mouse past the
+		-- target; the game's own turn-rate then cannot overshoot either.
+		local gain = math.clamp(smooth / 45, 0.08, 0.85)
 		local cap = 240
 		local stepX = math.clamp(dx * gain, -cap, cap)
 		local stepY = math.clamp(dy * gain, -cap, cap)
@@ -4259,6 +4269,30 @@ end
 local camState = { fixed = true, changedFrames = 0 }
 local frameErrors = 0
 
+-- Aim assist is bound past Enum.RenderPriority.Camera so its write land after
+-- the game has already placed the camera for the frame. In RenderStepped the
+-- recoil write landed last and the view snapped off the target mid-burst.
+local function aimStep(dt)
+	if terminated then
+		return
+	end
+	local camera = Workspace.CurrentCamera
+	if camera == nil then
+		return
+	end
+	local viewport = camera.ViewportSize
+	local center = Vector2.new(viewport.X / 2, viewport.Y / 2)
+	local okAim, aimErr = pcall(updateAim, camera, center, tonumber(dt) or (1 / 60))
+	if not okAim and frameErrors < 5 then
+		frameErrors = frameErrors + 1
+		log("warn", "aim step: " .. tostring(aimErr))
+	end
+end
+
+pcall(function()
+	RunService:BindToRenderStep("RivalsKitCamera", Enum.RenderPriority.Camera.Value + 1, aimStep)
+end)
+
 renderConn = RunService.RenderStepped:Connect(function(dt)
 	local camera = Workspace.CurrentCamera
 	if camera == nil then
@@ -4268,8 +4302,8 @@ renderConn = RunService.RenderStepped:Connect(function(dt)
 	local viewport = camera.ViewportSize
 	local center = Vector2.new(viewport.X / 2, viewport.Y / 2)
 
-	-- Camera + aim run in RenderStepped, the same thread public Rivals
-	-- scripts use, so the game's camera has already settled this frame.
+	-- Shot bending and bookkeeping stay on RenderStepped; only the camera
+	-- write moved to the bound step above.
 	-- Guarded per frame so one bad call can never freeze targeting.
 	local okStep, stepErr = pcall(function()
 		CamGuard.snapshot(camera)
@@ -4279,7 +4313,6 @@ renderConn = RunService.RenderStepped:Connect(function(dt)
 		if not camState.fixed then
 			camState.changedFrames = camState.changedFrames + 1
 		end
-		updateAim(camera, center, stepDt)
 		pcall(runInputAssist, camera, center)
 		pcall(catchProjectiles, camera)
 	end)
