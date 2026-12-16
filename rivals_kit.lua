@@ -1,9 +1,9 @@
 -- RIVALS KIT :: control deck
--- Version 1.2.2
+-- Version 1.2.3
 -- Menu: RightShift  |  ESP boxes, aim assist, silent aim, click scanner
 -- Pure ScreenGui overlay + render kit boxes. No Drawing required.
 
-local VERSION = "v1.2.2"
+local VERSION = "v1.2.3"
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -1596,7 +1596,7 @@ function UiKit.init(parent, tabDefs)
 
 	local verStr = tostring(VERSION or "")
 	local titleText = "RIVALS KIT"
-	if verStr ~= "" and verStr ~= "1.2.2" then
+	if verStr ~= "" and verStr ~= "1.2.3" then
 		titleText = "RIVALS KIT  " .. verStr
 	end
 
@@ -3598,7 +3598,7 @@ end
 ----------------------------------------------------------------------
 -- Aim assist (sticky target, angular smoothing, speed clamp)
 ----------------------------------------------------------------------
-local aimLock = { part = nil, untilTime = 0 }
+local aimLock = { part = nil, untilTime = 0, since = 0 }
 local aimPrevDown = false
 local aimDebug = { active = false, target = "-", mode = "-", moving = false }
 
@@ -3659,6 +3659,9 @@ local function updateAim(camera, center, dt)
 		targetPart = aimLock.part
 	else
 		targetPart = pickTarget(camera, center)
+		if targetPart ~= aimLock.part then
+			aimLock.since = os.clock()
+		end
 		aimLock.part = targetPart
 		aimLock.untilTime = os.clock() + 0.6
 	end
@@ -3722,14 +3725,27 @@ local function updateAim(camera, center, dt)
 
 	local ease = 1 - math.exp(-smooth * dt)
 
-	-- if the player is actively moving the mouse, ease off so aim never fights input
-	local mouseDelta = UserInputService:GetMouseDelta()
-	if mouseDelta.Magnitude > 6 then
-		ease = ease * 0.55
+	-- The hand driving the mouse always wins. More than a few pixels of real
+	-- movement in one frame means the player is aiming, so hold off completely
+	-- instead of stacking our step on top of theirs and yanking the view.
+	local okDelta, mouseDelta = pcall(function()
+		return UserInputService:GetMouseDelta()
+	end)
+	if okDelta and mouseDelta ~= nil and mouseDelta.Magnitude > 3.5 then
+		aimLock.since = os.clock()
+		return
 	end
 
-	local maxStep = math.rad(tonumber(cfg.aim_maxspeed) or 1200) * dt
-	local t = math.min(ease, maxStep / math.max(angle, 0.0001))
+	-- Ramp in per acquire: the frames right after a fresh lock are the slowest,
+	-- so a new target slides into the crosshair instead of snapping to it.
+	local held = os.clock() - (aimLock.since or 0)
+	local ramp = math.clamp(held / 0.22, 0.15, 1)
+
+	-- Hard ceiling per frame keeps the view under ~4.5 degrees of travel a
+	-- frame no matter what the config says, which is what stops the jump.
+	local rateCap = math.rad(math.clamp(tonumber(cfg.aim_maxspeed) or 600, 30, 1200)) * dt
+	local frameCap = math.rad(4.5)
+	local t = math.min(ease * ramp, rateCap / math.max(angle, 0.0001), frameCap / math.max(angle, 0.0001))
 
 	local newDir = currentDir:Lerp(desiredDir, t)
 	if newDir.Magnitude < 0.001 then
