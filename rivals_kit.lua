@@ -1,9 +1,9 @@
 -- RIVALS KIT :: control deck
--- Version v1.2.0
+-- Version v1.2.1
 -- Menu: RightShift  |  ESP boxes, aim assist, silent aim, click scanner
 -- Pure ScreenGui overlay + render kit boxes. No Drawing required.
 
-local VERSION = "v1.2.0"
+local VERSION = "v1.2.1"
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -57,19 +57,19 @@ local DEFAULTS = {
 	fullbright = false,
 	fovcircle = true,
 	tracer = true,
-	watermark = false,
-	stats = false,
+	watermark = true,
+	stats = true,
 	max_dist = 500,
 	bots = true,
 
-	-- Aim assist
-	aim = false,
-	aim_key = "rmb",
+	-- Aim assist (best out-of-the-box setup: always-on hard lock)
+	aim = true,
+	aim_key = "always",
 	aim_mode = "hold",
-	aim_fov = 140,
-	aim_smooth = 12,
-	aim_maxspeed = 540,
-	aim_prediction = 0.06,
+	aim_fov = 180,
+	aim_smooth = 30,
+	aim_maxspeed = 1200,
+	aim_prediction = 0.12,
 
 	-- Silent aim
 	silent = true,
@@ -170,7 +170,6 @@ local function updateChams(player)
 		highlight.Enabled = false
 	end
 end
-
 
 ----------------------------------------------------------------------
 -- Kit helpers
@@ -1597,7 +1596,7 @@ function UiKit.init(parent, tabDefs)
 
 	local verStr = tostring(VERSION or "")
 	local titleText = "RIVALS KIT"
-	if verStr ~= "" and verStr ~= "v1.2.0" then
+	if verStr ~= "" and verStr ~= "v1.2.1" then
 		titleText = "RIVALS KIT  " .. verStr
 	end
 
@@ -2561,7 +2560,6 @@ function CamGuard.unchanged(camera, epsilon)
 	end
 	return CamGuard.compare(camera.CFrame, saved, epsilon)
 end
-
 ----------------------------------------------------------------------
 -- Hitbox expander
 ----------------------------------------------------------------------
@@ -2653,12 +2651,18 @@ end
 
 local function canSee(targetPart)
 	local camera = Workspace.CurrentCamera
-	if camera == nil then
+	if camera == nil or targetPart == nil then
 		return false
+	end
+	local origin = camera.CFrame.Position
+	local delta = targetPart.Position - origin
+	if delta.Magnitude < 1 then
+		return true
 	end
 	local params = RaycastParams.new()
 	params.FilterType = Enum.RaycastFilterType.Exclude
-	local ignore = {}
+	params.IgnoreWater = true
+	local ignore = { camera }
 	if LocalPlayer.Character then
 		table.insert(ignore, LocalPlayer.Character)
 	end
@@ -2669,13 +2673,30 @@ local function canSee(targetPart)
 	local result = nil
 	scriptBypass = true
 	local ok = pcall(function()
-		result = Workspace:Raycast(camera.CFrame.Position, targetPart.Position - camera.CFrame.Position, params)
+		result = Workspace:Raycast(origin, delta, params)
 	end)
 	scriptBypass = false
 	if not ok then
 		return false
 	end
-	return result == nil
+	if result == nil then
+		return true
+	end
+	-- thin cover / edge grazes count as visible, same tolerance as public kits
+	return (result.Position - targetPart.Position).Magnitude < 4
+end
+
+local function targetPartOf(character)
+	if character == nil then
+		return nil
+	end
+	for _, name in ipairs({ "Head", "UpperTorso", "Torso", "HumanoidRootPart" }) do
+		local part = character:FindFirstChild(name)
+		if part and part:IsA("BasePart") then
+			return part
+		end
+	end
+	return nil
 end
 
 local npcCache = {}
@@ -2754,7 +2775,7 @@ local function pickTarget(camera, center)
 	for _, player in ipairs(Players:GetPlayers()) do
 		if player ~= LocalPlayer and not isTeammate(player) then
 			local character = player.Character
-			local head = character and character:FindFirstChild("Head")
+			local head = targetPartOf(character)
 			local humanoid = character and character:FindFirstChildOfClass("Humanoid")
 			if head and humanoid and humanoid.Health > 0 then
 				local point, onScreen = camera:WorldToViewportPoint(head.Position)
@@ -2797,7 +2818,7 @@ local function pickSilent(camera, center)
 	for _, player in ipairs(Players:GetPlayers()) do
 		if player ~= LocalPlayer and not isTeammate(player) then
 			local character = player.Character
-			local part = character and character:FindFirstChild("Head")
+			local part = targetPartOf(character)
 			local humanoid = character and character:FindFirstChildOfClass("Humanoid")
 			if part and humanoid and humanoid.Health > 0 then
 				local point, onScreen = camera:WorldToViewportPoint(part.Position)
@@ -3575,8 +3596,26 @@ end
 ----------------------------------------------------------------------
 local aimLock = { part = nil, untilTime = 0 }
 local aimPrevDown = false
+local aimDebug = { active = false, target = "-", mode = "-", moving = false }
+
+local function isFirstPerson(camera)
+	local localCharacter = LocalPlayer.Character
+	local localHead = localCharacter and localCharacter:FindFirstChild("Head")
+	if localHead ~= nil and (camera.CFrame.Position - localHead.Position).Magnitude < 1.5 then
+		return true
+	end
+	local okBehavior, behavior = pcall(function()
+		return UserInputService.MouseBehavior
+	end)
+	return okBehavior and behavior == Enum.MouseBehavior.LockCenter
+end
 
 local function updateAim(camera, center, dt)
+	aimDebug.active = false
+	aimDebug.target = "-"
+	aimDebug.mode = "-"
+	aimDebug.moving = false
+
 	-- The silent path never writes the camera. Only the opt-in aim-assist
 	-- block below eases it, and only while the aim key is held/toggled.
 	local localHumanoid = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
@@ -3618,6 +3657,8 @@ local function updateAim(camera, center, dt)
 	if targetPart == nil then
 		return
 	end
+	aimDebug.active = true
+	aimDebug.target = (targetPart.Parent and targetPart.Parent.Name) or "?"
 
 	local target = targetPart.Position
 	local prediction = tonumber(cfg.aim_prediction) or 0
@@ -3632,54 +3673,28 @@ local function updateAim(camera, center, dt)
 		return
 	end
 
-	local smooth = math.max(tonumber(cfg.aim_smooth) or 12, 0.5)
+	local smooth = math.max(tonumber(cfg.aim_smooth) or 30, 0.5)
+	local firstPerson = isFirstPerson(camera)
+	aimDebug.mode = firstPerson and "fp" or "tp"
 
-	-- First person: the game keeps ownership of the camera in its own frame
-	-- step, so CFrame writes get overwritten. Move the real mouse toward the
-	-- target instead; the game's camera follows the mouse natively.
-	local localCharacter = LocalPlayer.Character
-	local localHead = localCharacter and localCharacter:FindFirstChild("Head")
-	local firstPerson = false
-	if localHead ~= nil and (camera.CFrame.Position - localHead.Position).Magnitude < 1.5 then
-		firstPerson = true
-	end
-	local okBehavior, behavior = pcall(function()
-		return UserInputService.MouseBehavior
-	end)
-	if okBehavior and behavior == Enum.MouseBehavior.LockCenter then
-		firstPerson = true
-	end
-
+	-- First person: the game owns the camera and overwrites CFrame writes, so
+	-- move the real mouse. Error is measured from the viewport crosshair, not
+	-- the cursor, so GUI inset can never bias where the camera settles.
 	if firstPerson and canMoveMouse then
 		local point, onScreen = camera:WorldToViewportPoint(target)
 		if point.Z <= 0 or not onScreen then
 			return
 		end
-		local okLoc, mouseLoc = pcall(function()
-			return UserInputService:GetMouseLocation()
-		end)
-		if not okLoc or mouseLoc == nil then
-			mouseLoc = center
-		end
-		local dx = point.X - mouseLoc.X
-		local dy = point.Y - mouseLoc.Y
-		if math.abs(dx) <= 1 and math.abs(dy) <= 1 then
+		local dx = point.X - center.X
+		local dy = point.Y - center.Y
+		if math.abs(dx) <= 0.75 and math.abs(dy) <= 0.75 then
 			return
 		end
-		local gain = math.clamp(14 / smooth, 0.35, 1.25) * 0.5
-		local stepX = dx * gain
-		local stepY = dy * gain
-		local cap = 90
-		if stepX > cap then
-			stepX = cap
-		elseif stepX < -cap then
-			stepX = -cap
-		end
-		if stepY > cap then
-			stepY = cap
-		elseif stepY < -cap then
-			stepY = -cap
-		end
+		local gain = math.clamp(smooth / 20, 0.08, 1)
+		local cap = 240
+		local stepX = math.clamp(dx * gain, -cap, cap)
+		local stepY = math.clamp(dy * gain, -cap, cap)
+		aimDebug.moving = true
 		pcall(function()
 			moveMouseFn(stepX, stepY)
 		end)
@@ -3703,7 +3718,7 @@ local function updateAim(camera, center, dt)
 		ease = ease * 0.55
 	end
 
-	local maxStep = math.rad(tonumber(cfg.aim_maxspeed) or 540) * dt
+	local maxStep = math.rad(tonumber(cfg.aim_maxspeed) or 1200) * dt
 	local t = math.min(ease, maxStep / math.max(angle, 0.0001))
 
 	local newDir = currentDir:Lerp(desiredDir, t)
@@ -3711,6 +3726,10 @@ local function updateAim(camera, center, dt)
 		return
 	end
 	newDir = newDir.Unit
+	if firstPerson then
+		aimDebug.mode = "fp-cam"
+	end
+	aimDebug.moving = true
 	camera.CFrame = CFrame.lookAt(origin, origin + newDir)
 end
 
@@ -3763,7 +3782,6 @@ local function runInputAssist(camera, center)
 		end
 	end
 end
-
 
 ----------------------------------------------------------------------
 -- Overlay ScreenGui: render-kit ESP boxes, line-kit tracer, FOV ring,
@@ -3848,7 +3866,7 @@ local watermarkLabel = createInstance("TextLabel", {
 
 local statusLabel = createInstance("TextLabel", {
 	Name = "Status",
-	Size = UDim2.fromOffset(560, 44),
+	Size = UDim2.fromOffset(900, 46),
 	Position = UDim2.fromOffset(16, 46),
 	BackgroundTransparency = 1,
 	Font = Enum.Font.Code,
@@ -4328,18 +4346,23 @@ renderConn = RunService.RenderStepped:Connect(function(dt)
 
 	if truthy(cfg.stats) then
 		local targetText = silentState.active and "LOCKED" or "none"
+		local aimText = truthy(cfg.aim) and (aimDebug.active and "LOCKED" or "on") or "off"
 		statusLabel.Text = string.format(
-			"index:%s  namecall:%s  silent:%s  target:%s  cam:%s\nredirects:%d  last:%s  rigs:%d  clicks:%d  cam-moves:%d",
+			"index:%s  namecall:%s  silent:%s  target:%s  cam:%s  aim:%s\nredirects:%d  last:%s  aim-target:%s  aim-mode:%s  rigs:%d  clicks:%d  cam-moves:%d  mouse-move:%s",
 			silentState.ready and "READY" or "BLOCKED",
 			silentState.namecallOk and "READY" or "BLOCKED",
 			truthy(cfg.silent) and "on" or "off",
 			targetText,
 			camState.fixed and "fixed" or "moved",
+			aimText,
 			silentState.hits,
 			silentState.lastEvent ~= "" and silentState.lastEvent or "-",
+			aimDebug.target,
+			aimDebug.mode,
 			#npcCache,
 			clickCount,
-			camState.changedFrames
+			camState.changedFrames,
+			canMoveMouse and "yes" or "no"
 		)
 		statusLabel.Color = silentState.ready and Color3.fromRGB(150, 200, 175) or Color3.fromRGB(255, 140, 120)
 		statusLabel.Visible = true
