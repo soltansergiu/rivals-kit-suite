@@ -1,9 +1,12 @@
--- snipe for animals :: range kit v1.2.1
+-- snipe for animals :: range kit v1.2.2
 -- one file. uses the game's own remotes and shared modules for exact values.
 -- hotkeys: RightShift = pause / resume, End = menu (on/off toggles + unload).
 -- every boot step prints to the executor console - a silent start is never a guess.
 
-print("[range kit] boot v1.2.1 - executor: " .. tostring(type(identifyexecutor) == "function" and identifyexecutor() or "unknown"))
+local okExec, execName = pcall(function()
+	return type(identifyexecutor) == "function" and (identifyexecutor() or "unknown") or "unknown"
+end)
+print("[range kit] boot v1.2.2 - executor: " .. tostring(okExec and execName or "identifyexecutor errored"))
 
 -- single instance: re-executing stops any previous run cleanly
 local RUN = {}
@@ -88,12 +91,15 @@ pcall(function() bootGui:Destroy() end)
 print("[range kit] game services found - arming (placeId " .. tostring(game.PlaceId) .. ")")
 
 local function withGameIdentity(fn)
-	if type(getthreadidentity) == "function" and type(setthreadidentity) == "function" then
-		local prev = getthreadidentity()
-		setthreadidentity(2)
-		local results = { pcall(fn) }
-		setthreadidentity(prev)
-		return table.unpack(results)
+	-- identity switch is best-effort: if the executor restricts it, require still runs plain
+	local okPrev, prev = pcall(getthreadidentity)
+	if okPrev and type(setthreadidentity) == "function" then
+		local okSet = pcall(setthreadidentity, 2)
+		if okSet then
+			local results = { pcall(fn) }
+			pcall(setthreadidentity, prev)
+			return table.unpack(results)
+		end
 	end
 	return pcall(fn)
 end
@@ -1030,7 +1036,7 @@ local function refreshHud()
 	local perHour = math.floor(state.caught * 3600 / math.max(os.clock() - state.openedAt, 30))
 	local money = getAttribute("Money")
 	label.Text = string.format(
-		"RANGE KIT v1.2.1  |  %s\n%s\ncaught:%d (%d/h)  2x:%d  best:%s\nmoney:%s  next:%.1fs  End menu  RShift pause",
+		"RANGE KIT v1.2.2  |  %s\n%s\ncaught:%d (%d/h)  2x:%d  best:%s\nmoney:%s  next:%.1fs  End menu  RShift pause",
 		not CFG.master and "KIT OFF" or (CFG.paused and "PAUSED" or "LIVE"),
 		state.status,
 		state.caught,
@@ -1049,8 +1055,9 @@ task.spawn(function()
 	end
 end)
 
--- menu (End opens / closes)
+-- menu (End opens / closes). pcall-wrapped: menu failure must not kill the kit.
 print("[range kit] building menu")
+local menuOk, menuErr = pcall(function()
 local menuFrame = Instance.new("Frame")
 menuFrame.Name = "RangeKitMenu"
 menuFrame.Size = UDim2.fromOffset(260, 392)
@@ -1074,7 +1081,7 @@ local menuTitle = Instance.new("TextLabel")
 menuTitle.Name = "RangeKitMenuTitle"
 menuTitle.Size = UDim2.new(1, 0, 0, 34)
 menuTitle.BackgroundColor3 = Color3.fromRGB(26, 28, 34)
-menuTitle.Text = "  RANGE KIT v1.2.1   (End closes)"
+menuTitle.Text = "  RANGE KIT v1.2.2   (End closes)"
 menuTitle.TextXAlignment = Enum.TextXAlignment.Left
 menuTitle.Font = Enum.Font.Code
 menuTitle.TextSize = 13
@@ -1218,6 +1225,10 @@ track(UserInputService.InputBegan:Connect(function(input, processed)
 		end
 	end
 end))
+end)
+if not menuOk then
+	warn("[range kit] menu failed - kit still runs: " .. tostring(menuErr))
+end
 
 if getgenv then
 	getgenv().RANGE_KIT_CLEANUP = function()
