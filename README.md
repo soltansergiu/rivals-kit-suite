@@ -1,3 +1,12 @@
+# rivals-kit-suite
+
+Two kits in this repo. Both are single-file Roblox scripts: paste the loadstring into any executor while in the game.
+
+- **RIVALS KIT** (`rivals_kit.lua`) - PvP suite for **RIVALS**: ESP, aim assist, silent aim, trigger bot, click scanner.
+- **SNIPE FOR ANIMALS RANGE KIT** (`snipe_animals.lua`) - AFK farm kit for **Snipe For Animals**: zero-wasted-shot auto snipe, auto train, auto shop, auto sell, auto claims.
+
+---
+
 # RIVALS KIT :: control deck - v1.2.3
 
 ESP boxes, aim assist, silent aim and a PlayerGui click scanner for **RIVALS** (Roblox). Single-file ScreenGui script with a Framer-style obsidian control deck (UiKit + InputKit redesigned by Antigravity: layered cards, hairline borders, gradient accent rail, pill toggles with tweened knobs, gradient sliders, hover/press micro-states, drag-anywhere header, RightShift toggle, Esc close).
@@ -41,3 +50,39 @@ Press **Right Shift** to open/close. Three tabs:
 - Aim assist in first person needs `mousemoverel` from the executor (reported in stats as `mouse-move:yes/no` and in the boot log); if missing it falls back to CFrame writes, which Rivals overwrites.
 - Trigger bot and cursor aim need `mouse1click` / `mousemoverel` (both off by default).
 - Version 1.2.2 - source assembled in `Scripts/rk_part1..4.lua`; UI kit designed by Antigravity.
+
+---
+
+# SNIPE FOR ANIMALS :: range kit - v1.0
+
+AFK farming kit for **Snipe For Animals** (Roblox). One file, no menu: it drives the game's own remotes and shared modules directly and runs a compact status HUD. Built around the one thing public SFA scripts keep getting wrong - wasted shots - it times every shot against the game's real kill-lock math, waits out refusals and world events, and trains on the AFK station during downtime instead of standing idle.
+
+## Load
+
+```lua
+loadstring(game:HttpGet("https://raw.githubusercontent.com/soltansergiu/rivals-kit-suite/main/snipe_animals.lua"))()
+```
+
+## What it does
+
+- **Auto snipe, zero wasted shots** - lists herds across every reachable stage, ranks targets by cash/sec and catch odds (new-for-index animals first), and fires `HerdShoot` only when the game's own `ScopeReach.canShoot` says the line can hit. Each shot's cooldown is read from the game's `Herd.killLockFor`, so nothing is ever fired into a kill lock. Refused shots, other players' kills and stale herds go on a 15s skip list.
+- **Shot counter sync** - finds the game's own `Client.Hunt.fire` closure with `getgc` and keeps its shot-counter upvalue in step with every fired shot, so server-side shot validation never desyncs.
+- **Lucky snipe aware** - reads the game's lucky toggle from the same closure, so lucky shots fire exactly when your in-game lucky snipe is armed.
+- **Auto train between shots** - every idle window (no herd, kill lock, world event) is spent on your AFK station, x2 tap prompts included.
+- **Auto shop** - buys the best affordable gun when money allows, equips the best owned gun, upgrades the farm plot and AFK station when affordable.
+- **Auto pets** - keeps best animals equipped on a timer, sells junk with keep rules: Secret-tier and above, any mutation, and animals of size 1.5+ are always kept.
+- **Auto claims** - offline earnings every 60s, free chest, completed bounties, index trail rewards, best trail auto-equipped.
+- **Anti-AFK** - VirtualUser idler so the 20-minute Roblox kick never fires.
+- **Status HUD** - top-left panel: LIVE/PAUSED, current action, catch count and per-hour rate, best catch, money, seconds to next shot.
+
+## Hotkeys
+
+- **RightShift** - pause / resume everything.
+- **End** - pause and destroy the HUD; the loop keeps idling, so re-execute the loadstring to start fresh.
+
+## Notes
+
+- Shot counter sync needs an executor with `getgc` / `debug.getupvalues` / `debug.info` (Solara, Xeno, Wave, Delta all qualify). Without it the kit still snipes, trains, sells and claims - it just skips the counter sync.
+- Target ranking, kill locks, shop prices and pet stats are read from the game's shared modules at runtime, so game updates that keep the same module and remote names keep working.
+- Defaults: snipe on, best-first + new-for-index targeting, humanized 0.3-1.1s aim delay, train between shots, auto-equip every 25s, auto-sell every 45s.
+- Raw GitHub blocked on your network? Same file on jsDelivr: `https://cdn.jsdelivr.net/gh/soltansergiu/rivals-kit-suite@main/snipe_animals.lua`.
