@@ -53,7 +53,7 @@ Press **Right Shift** to open/close. Three tabs:
 
 ---
 
-# SNIPE FOR ANIMALS :: range kit - v1.0
+# SNIPE FOR ANIMALS :: range kit - v1.1
 
 AFK farming kit for **Snipe For Animals** (Roblox). One file, no menu: it drives the game's own remotes and shared modules directly and runs a compact status HUD. Built around the one thing public SFA scripts keep getting wrong - wasted shots - it times every shot against the game's real kill-lock math, waits out refusals and world events, and trains on the AFK station during downtime instead of standing idle.
 
@@ -78,9 +78,12 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/soltansergiu/rivals-k
 ## Hotkeys
 
 - **RightShift** - pause / resume everything.
-- **End** - pause and destroy the HUD; the loop keeps idling, so re-execute the loadstring to start fresh.
+- **End** - full unload: stops the loop, disconnects every hook, removes the HUD.
 
 ## Notes
+
+- **If it seems not to start, open the executor console - it always says why.** v1.1 prints every boot step (`[range kit] boot ...`, `game services found - arming`). Nothing at all in the console means the executor itself did not run the script (patched / not attached). `STOPPED: no LocalPlayer` means you executed before joining. `STOPPED: game services not found` means you are not in Snipe For Animals (or the map is still loading).
+- Re-executing the loadstring replaces any old run cleanly - no double loops.
 
 - Shot counter sync needs an executor with `getgc` / `debug.getupvalues` / `debug.info` (Solara, Xeno, Wave, Delta all qualify). Without it the kit still snipes, trains, sells and claims - it just skips the counter sync.
 - Target ranking, kill locks, shop prices and pet stats are read from the game's shared modules at runtime, so game updates that keep the same module and remote names keep working.
