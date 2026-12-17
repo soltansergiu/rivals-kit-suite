@@ -1,0 +1,849 @@
+-- snipe for animals :: range kit v1.0
+-- one file. uses the game's own remotes and shared modules for exact values.
+-- hotkeys: RightShift = pause / resume kit, End = unload.
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local CollectionService = game:GetService("CollectionService")
+local HttpService = game:GetService("HttpService")
+local VirtualUser = game:GetService("VirtualUser")
+local TeleportService = game:GetService("TeleportService")
+local UserInputService = game:GetService("UserInputService")
+local StarterPlayer = game:GetService("StarterPlayer")
+
+local LocalPlayer = Players.LocalPlayer
+local Remotes = ReplicatedStorage:WaitForChild("Remotes", 15)
+local Shared = ReplicatedStorage:WaitForChild("Shared", 15)
+if not Remotes or not Shared or not Shared:FindFirstChild("Herd") then
+	return
+end
+
+local function req(path)
+	local node = Shared
+	for _, part in ipairs(path) do
+		node = node:FindFirstChild(part)
+		if not node then return nil end
+	end
+	local ok, module = pcall(require, node)
+	if ok then return module end
+	return nil
+end
+
+local Herd = req({ "Herd" })
+local Eggs = req({ "Eggs" })
+local Pets = req({ "Pets" })
+local Farm = req({ "Farm" })
+local Quests = req({ "Quests" })
+local GunShop = req({ "GunShop" })
+local Creatures = req({ "Creatures" })
+local ScopeReach = req({ "ScopeReach" })
+local AfkStation = req({ "AfkStation" })
+local WorldEvent = req({ "WorldEvent" })
+local AnimalIndex = req({ "AnimalIndex" })
+local Clock = req({ "Clock" })
+
+local CFG = {
+	paused = false,
+	snipe = true,
+	bestFirst = true,
+	newFirst = true,
+	minCash = 0,
+	extraDelay = 0,
+	humanize = true,
+	trainBetween = true,
+	autoBoost = true,
+	equipBest = true,
+	equipEvery = 25,
+	autoSell = true,
+	sellEvery = 45,
+	upgrades = true,
+	guns = true,
+	claims = true,
+	antiAfk = true,
+	autoRejoin = false,
+	keepRarities = {
+		Secret = true, Ancient = true, Divine = true, Ethereal = true,
+		Cosmic = true, Eternal = true, Infinite = true, Mystery = true,
+	},
+	keepSize = 1.5,
+	lineDistance = 12,
+	lookAgain = 1.0,
+}
+
+local LINE_DISTANCE = CFG.lineDistance
+local AIM_MIN, AIM_MAX = 0.3, 1.1
+local HERD_TTL = 2.5
+local SKIP_TTL = 15
+
+local state = {
+	caught = 0,
+	best = "none yet",
+	bestCash = 0,
+	status = "Idle",
+	nextShot = 0,
+	nextSell = 0,
+	nextEquip = 0,
+	nextShop = 0,
+	nextOffline = 0,
+	nextClaim = 0,
+	lastMoney = 0,
+	herds = {},
+	skipped = {},
+	animals = {},
+	indexStages = {},
+	openedAt = os.clock(),
+}
+
+local function log(text)
+	state.status = text
+end
+
+local function getRoot()
+	local character = LocalPlayer.Character
+	return character and character:FindFirstChild("HumanoidRootPart")
+end
+
+local function getAttribute(name)
+	return LocalPlayer:GetAttribute(name) or 0
+end
+
+local function teleport(cframe)
+	local root = getRoot()
+	if root then
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.CFrame = cframe
+	end
+end
+
+local function loadGameData()
+	local ok = pcall(function()
+		if AnimalIndex and AnimalIndex.stages then
+			state.indexStages = AnimalIndex.stages()
+		end
+		if Creatures and Creatures.index then
+			for _, entry in ipairs(Creatures.index()) do
+				if not AnimalIndex or not AnimalIndex.hunted or AnimalIndex.hunted(entry) then
+					local name = entry.name
+					state.animals[name] = {
+						label = entry.shown or name,
+						stage = entry.stage,
+						tier = Eggs and Eggs.tierOf and Eggs.tierOf(name) or "?",
+						cash = Eggs and Eggs.petCash and Eggs.petCash(name) or 0,
+						odds = Herd and Herd.catchOdds and Herd.catchOdds(name) or 0,
+					}
+				end
+			end
+		end
+	end)
+	return ok
+end
+
+loadGameData()
+
+local function leaveTraining()
+	if not LocalPlayer:GetAttribute("AfkTraining") then
+		return
+	end
+	pcall(function() Remotes.AfkLeave:FireServer() end)
+	local deadline = os.clock() + 2
+	while LocalPlayer:GetAttribute("AfkTraining") and os.clock() < deadline do
+		task.wait()
+	end
+end
+
+local function getStation()
+	local folder = workspace:FindFirstChild("AfkStations")
+	return folder and folder:FindFirstChild(tostring(LocalPlayer.UserId))
+end
+
+local function train()
+	local station = getStation()
+	local root = getRoot()
+	if not station or not root or LocalPlayer:GetAttribute("AfkTraining") then
+		return false
+	end
+	if (station:GetAttribute("Level") or 0) < 1 then
+		pcall(function() Remotes.AfkUpgrade:FireServer() end)
+		task.wait(1)
+		return false
+	end
+	local origin = station:GetAttribute("Origin")
+	if origin == nil then return false end
+	local spot = origin + Vector3.new(0, 3, 0)
+	local spotPos = spot.Position or spot
+	if (root.Position - spotPos).Magnitude < 10 then
+		teleport(spot + Vector3.new(0, 0, 20))
+		task.wait(0.5)
+	end
+	teleport(spot)
+	task.wait(1.5)
+	return true
+end
+
+local function standAtLine()
+	local root = getRoot()
+	if not root or not ScopeReach or not ScopeReach.lines then
+		return false, false
+	end
+	local ok, line = pcall(function() return ScopeReach.lines()[1] end)
+	if not ok or not line then
+		return false, false
+	end
+	local okFacing, facing = pcall(function() return select(2, ScopeReach.lineOf(line)) end)
+	if not okFacing or not facing then
+		return false, false
+	end
+	local position = line.Position - facing * LINE_DISTANCE + Vector3.new(0, 3.5, 0)
+	local offset = root.Position - position
+	local moved = math.abs(offset.Z) > 2 or math.abs(offset.X) > 35 or math.abs(offset.Y) > 8
+	if moved then
+		leaveTraining()
+		teleport(CFrame.lookAlong(position, facing))
+		task.wait(0.5)
+	end
+	return true, moved
+end
+
+local function reachableStages()
+	local list = {}
+	local stagesFolder = workspace:FindFirstChild("Stages")
+	if not stagesFolder or not ScopeReach then
+		return list
+	end
+	local okEdge, edge = pcall(function()
+		return ScopeReach.edge(ScopeReach.zoomOf(LocalPlayer))
+	end)
+	if not okEdge then edge = nil end
+	for _, stage in ipairs(stagesFolder:GetChildren()) do
+		local number = tonumber(stage.Name:match("^Stage(%d+)$"))
+		local laneZ = stage:GetAttribute("LaneZ")
+		local okOpen, isOpen = pcall(function() return ScopeReach.isOpen(stage) end)
+		if number and laneZ and okOpen and isOpen and (not edge or laneZ - 36 < edge) then
+			list[#list + 1] = number
+		end
+	end
+	return list
+end
+
+local function refreshHerds(stages)
+	local pending = 0
+	for _, stage in ipairs(stages) do
+		local cached = state.herds[stage]
+		if not cached or os.clock() - cached.time > HERD_TTL then
+			pending = pending + 1
+			task.spawn(function()
+				local ok, list = pcall(function()
+					return Remotes.HerdList:InvokeServer(stage)
+				end)
+				state.herds[stage] = {
+					time = os.clock(),
+					list = ok and type(list) == "table" and list or {},
+				}
+				pending = pending - 1
+			end)
+		end
+	end
+	local deadline = os.clock() + 2
+	while pending > 0 and os.clock() < deadline do
+		task.wait()
+	end
+end
+
+local function skipActive(id)
+	local at = state.skipped[id]
+	if not at then return false end
+	if os.clock() - at > SKIP_TTL then
+		state.skipped[id] = nil
+		return false
+	end
+	return true
+end
+
+local function pickTarget()
+	local stages = reachableStages()
+	refreshHerds(stages)
+	local unlocked = {}
+	if AnimalIndex and AnimalIndex.unlocked then
+		pcall(function() unlocked = AnimalIndex.unlocked(LocalPlayer) end)
+	end
+	local now = (Clock and Clock.now and Clock.now() or os.clock()) + 0.2
+	local best, bestPriority, bestCash, bestOdds
+
+	for _, stage in ipairs(stages) do
+		local cached = state.herds[stage]
+		for _, entry in ipairs(cached and cached.list or {}) do
+			local info = state.animals[entry.Name]
+			if info and not skipActive(entry.Id) and info.cash >= CFG.minCash then
+				local okPose, pose = pcall(function() return Herd.pose(entry, now) end)
+				if okPose and pose and pose.Position then
+					local okX = math.abs(pose.Position.X) < (Herd.LeftX or math.huge)
+					local okShot = false
+					pcall(function() okShot = ScopeReach.canShoot(LocalPlayer, pose.Position.Z) end)
+					if okX and okShot then
+						local priority = 0
+						if CFG.newFirst and unlocked[entry.Name] == nil then
+							priority = priority + 1
+						end
+						local cash = CFG.bestFirst and info.cash or 0
+						local odds = CFG.bestFirst and info.odds or 0
+						local better = best == nil
+							or priority > bestPriority
+							or (priority == bestPriority and (cash > bestCash
+								or (cash == bestCash and odds > bestOdds)))
+						if better then
+							best, bestPriority, bestCash, bestOdds = entry, priority, cash, odds
+						end
+					end
+				end
+			end
+		end
+	end
+	return best
+end
+
+local pendingShot = nil
+
+Remotes.HerdRefused.OnClientEvent:Connect(function(id, reason)
+	if pendingShot and pendingShot.id == id then
+		pendingShot.result = reason
+	end
+end)
+
+local function onCatch(name, scale, mutation)
+	local info = state.animals[name]
+	local label = info and info.label or name
+	if mutation then
+		label = mutation .. " " .. label
+	end
+	state.caught = state.caught + 1
+	local cash = info and info.cash or 0
+	if cash > state.bestCash then
+		state.bestCash = cash
+		state.best = string.format("%s  $%s/s", label, tostring(math.floor(cash)))
+	end
+end
+
+Remotes.HerdKill.OnClientEvent:Connect(function(id, userId, name, scale, mutation, mystery, _, dice, lucky, _, odds)
+	local mine = userId == LocalPlayer.UserId
+	scale = tonumber(scale) or 1
+	mutation = type(mutation) == "string" and mutation or nil
+	state.skipped[id] = os.clock()
+	if pendingShot and pendingShot.id == id then
+		pendingShot.kill = {
+			scale = scale,
+			mutation = mutation,
+			mystery = mystery == true,
+			dice = type(dice) == "table" and #dice or 0,
+			lucky = lucky == true,
+		}
+		pendingShot.result = mine and "Caught" or "Gone"
+	end
+	if mine and state.animals[name] then
+		onCatch(name, scale, mutation)
+	end
+end)
+
+-- the game keeps a shot counter and a lucky toggle as upvalues of Client.Hunt.fire
+local gameHunt = nil
+local nextHuntSearch = 0
+
+local function findHunt()
+	if gameHunt then return true end
+	if os.clock() < nextHuntSearch then return false end
+	nextHuntSearch = os.clock() + 5
+	if type(getgc) ~= "function" or type(islclosure) ~= "function" or type(isexecutorclosure) ~= "function" then
+		return false
+	end
+	pcall(function()
+		for _, object in ipairs(getgc()) do
+			if type(object) == "function" and islclosure(object) and not isexecutorclosure(object) then
+				local source = debug.info(object, "s")
+				local name = debug.info(object, "n")
+				if name == "fire" and source and source:match("Client%.Hunt$") then
+					local upvalues = debug.getupvalues(object)
+					for index, value in pairs(upvalues) do
+						local counter = upvalues[index - 1]
+						local switch = upvalues[index + 1]
+						if typeof(value) == "Instance"
+							and value.Name == "HerdShoot"
+							and type(counter) == "number"
+							and counter % 1 == 0
+							and type(switch) == "table"
+							and type(switch.isOn) == "function"
+						then
+							gameHunt = { fire = object, counterIndex = index - 1, switch = switch }
+						end
+					end
+				end
+			end
+		end
+	end)
+	return gameHunt ~= nil
+end
+
+local function hitPoint(entry)
+	if Herd and Herd.pose and state.lastPose then
+		local p = state.lastPose.Position
+		return p + Vector3.new((math.random() - 0.5) * 1.2, (math.random() - 0.5) * 1.2, (math.random() - 0.5) * 1.2)
+	end
+	return Vector3.zero
+end
+
+local function shoot(entry, pose)
+	local shot = { id = entry.Id }
+	pendingShot = shot
+	local lucky = false
+	local count = nil
+	if findHunt() then
+		local okCount, current = pcall(debug.getupvalue, gameHunt.fire, gameHunt.counterIndex)
+		if okCount and type(current) == "number" then
+			count = current + 1
+			pcall(debug.setupvalue, gameHunt.fire, gameHunt.counterIndex, count)
+		end
+		pcall(function() lucky = gameHunt.switch.isOn() == true end)
+	end
+	local point = pose and pose.Position or Vector3.zero
+	if point ~= Vector3.zero then
+		local jitter = Vector3.new((math.random() - 0.5) * 1.2, (math.random() - 0.5) * 1.2, (math.random() - 0.5) * 1.2)
+		pcall(function() Remotes.ShotFx:FireServer(point + jitter) end)
+	end
+	if count ~= nil then
+		Remotes.HerdShoot:FireServer(entry.Id, lucky, count)
+	else
+		Remotes.HerdShoot:FireServer(entry.Id, false)
+	end
+	local deadline = os.clock() + 1.5
+	while not shot.result and os.clock() < deadline do
+		task.wait()
+	end
+	pendingShot = nil
+	return shot.result, shot.kill
+end
+
+local function getCooldown(kill)
+	if Herd and Herd.killLockFor and kill then
+		local ok, seconds = pcall(Herd.killLockFor, false, kill.dice, kill.lucky, kill.scale, kill.mutation, kill.mystery)
+		if ok and type(seconds) == "number" then
+			return seconds + 0.3
+		end
+	end
+	return ((Herd and Herd.KillLock) or 6) + 4
+end
+
+local lineMoves = 0
+
+local function holdLine()
+	local atLine = standAtLine()
+	if not atLine then
+		lineMoves = lineMoves + 1
+		if lineMoves >= 3 then
+			lineMoves = 0
+			log("Paused: can't find the shooting line")
+			state.nextShot = os.clock() + 30
+		end
+		return false
+	end
+	lineMoves = 0
+	return true
+end
+
+local function snipe()
+	if os.clock() < state.nextShot then
+		if CFG.trainBetween then
+			log("Training until the next shot")
+			train()
+		end
+		return
+	end
+	if WorldEvent and WorldEvent.active and WorldEvent.active() then
+		log("World event running - waiting")
+		state.nextShot = os.clock() + 2
+		return
+	end
+	if not holdLine() then
+		return
+	end
+	local target = pickTarget()
+	if not target then
+		log("Waiting for an animal in range")
+		state.nextShot = os.clock() + (CFG.trainBetween and 1.5 or CFG.lookAgain)
+		if CFG.trainBetween then train() end
+		return
+	end
+
+	local info = state.animals[target.Name]
+	log("Sniping " .. (info and info.label or tostring(target.Name)))
+	if CFG.humanize then
+		task.wait(AIM_MIN + math.random() * (AIM_MAX - AIM_MIN))
+	else
+		task.wait(0.05)
+	end
+	if CFG.paused then return end
+	if not holdLine() then return end
+
+	local okPose, pose = pcall(function()
+		return Herd.pose(target, (Clock and Clock.now and Clock.now() or os.clock()) + 0.15)
+	end)
+	if not okPose or not pose or not pose.Position then
+		state.skipped[target.Id] = os.clock()
+		state.nextShot = os.clock() + 0.3
+		return
+	end
+
+	local result, kill = shoot(target, pose)
+	if result == "Caught" then
+		state.nextShot = os.clock() + getCooldown(kill) + CFG.extraDelay
+	elseif result == "Wait" or result == "Loading" or result == "Line" then
+		state.nextShot = os.clock() + 0.8
+	elseif result == "Event" then
+		state.nextShot = os.clock() + 5
+	else
+		state.skipped[target.Id] = os.clock()
+		state.nextShot = os.clock() + 0.3
+	end
+end
+
+local function handleGuns()
+	if not CFG.guns or os.clock() < state.nextShop then return false end
+	if not GunShop or not GunShop.ById then return false end
+	local okOwned, owned = pcall(function() return GunShop.owned(LocalPlayer) end)
+	local okBest, current = pcall(function() return GunShop.best(LocalPlayer) end)
+	if not okOwned or not okBest then return false end
+	owned = owned or {}
+	local money = getAttribute("Money")
+	local pick
+	for id, gun in pairs(GunShop.ById) do
+		if not owned[id] and gun.Order > (current and current.Order or 0) and gun.Price > 0 then
+			local okPrice, price = pcall(function() return GunShop.price(LocalPlayer, gun) end)
+			if okPrice and price <= money and (not pick or gun.Order > pick.Order) then
+				pick = gun
+			end
+		end
+	end
+	local remote, gunId
+	if pick then
+		remote, gunId = Remotes.GunShopBuy, pick.Id
+	elseif CFG.equipBest and current and getAttribute("GunId") ~= current.Id then
+		remote, gunId = Remotes.GunShopEquip, current.Id
+	end
+	if not remote then return false end
+
+	state.nextShop = os.clock() + 10
+	local pad = CollectionService:GetTagged("GunShopPad")[1]
+	local root = getRoot()
+	if not pad or not root then return false end
+	leaveTraining()
+	local home = root.CFrame
+	teleport(CFrame.new(pad.Position + Vector3.new(12, 4, 0)))
+	task.wait(0.8)
+	pcall(function() remote:FireServer(gunId) end)
+	task.wait(1)
+	teleport(home)
+	log(pick and ("Bought " .. tostring(gunId)) or ("Equipped " .. tostring(gunId)))
+	return true
+end
+
+local function getQuestData()
+	if not Quests then return nil end
+	local raw = LocalPlayer:GetAttribute(Quests.Attribute)
+	if type(raw) ~= "string" or raw == "" then return nil end
+	local ok, data = pcall(HttpService.JSONDecode, HttpService, raw)
+	if ok and type(data) == "table" and type(data.Slots) == "table" then
+		return data
+	end
+	return nil
+end
+
+local function claimBounties()
+	local data = getQuestData()
+	if not data then return end
+	local done = 0
+	for _, quest in ipairs(data.Slots) do
+		if (tonumber(quest.Got) or 0) >= (tonumber(quest.Goal) or 1) then
+			done = done + 1
+		end
+	end
+	local reward = (data.Claimed or 0) + 1
+	if reward <= done and (not Quests.Rewards or reward <= #Quests.Rewards) then
+		pcall(function() Remotes.Bounty:FireServer("Reward", reward) end)
+	end
+end
+
+local function claimIndexTrails()
+	if not AnimalIndex or not AnimalIndex.unlocked then return end
+	local okU, unlocked = pcall(function() return AnimalIndex.unlocked(LocalPlayer) end)
+	local okC, claimed = pcall(function() return AnimalIndex.claimed(LocalPlayer) end)
+	if not okU or not okC then return end
+	unlocked = unlocked or {}
+	claimed = claimed or {}
+	local bestStage, bestPercent
+	for _, stage in ipairs(state.indexStages) do
+		if AnimalIndex.Trails and AnimalIndex.Trails[stage.Name]
+			and AnimalIndex.complete and AnimalIndex.complete(stage, unlocked) then
+			if claimed[stage.Name] then
+				local okR, reward = pcall(function() return AnimalIndex.reward(stage) end)
+				local percent = okR and reward and reward.Percent or 0
+				if not bestPercent or percent > bestPercent then
+					bestStage, bestPercent = stage.Name, percent
+				end
+			else
+				pcall(function() Remotes.ClaimTrail:FireServer(stage.Name) end)
+				task.wait(0.4)
+			end
+		end
+	end
+	if bestStage and LocalPlayer:GetAttribute(AnimalIndex.EquippedAttribute) ~= bestStage then
+		pcall(function() Remotes.EquipTrail:FireServer(bestStage) end)
+	end
+end
+
+local inventory = { Pets = {} }
+
+Remotes.EggState.OnClientEvent:Connect(function(snapshot)
+	if type(snapshot) == "table" and snapshot.Pets then
+		inventory = snapshot
+	end
+end)
+
+pcall(function() Remotes.EggAction:FireServer("Sync") end)
+
+local function shouldSell(pet)
+	local info = state.animals[pet.Animal]
+	if not info or pet.Equipped or pet.Limited then return false end
+	if CFG.keepRarities[info.tier] then return false end
+	if pet.Mutation and CFG.keepRarities[pet.Mutation] then return false end
+	if (tonumber(pet.Scale) or 1) >= CFG.keepSize then return false end
+	return true
+end
+
+local selling = false
+
+local function sellPets()
+	if selling or not inventory.Pets then return 0 end
+	selling = true
+	if CFG.equipBest then
+		pcall(function() Remotes.EggAction:FireServer("EquipBest") end)
+		task.wait(0.8)
+	end
+	local ids = {}
+	for _, pet in ipairs(inventory.Pets) do
+		if shouldSell(pet) then
+			ids[#ids + 1] = pet.Id
+		end
+	end
+	local sold = 0
+	for _, id in ipairs(ids) do
+		if CFG.paused then break end
+		pcall(function() Remotes.EggAction:FireServer("Sell", id) end)
+		sold = sold + 1
+		task.wait(0.3)
+	end
+	selling = false
+	return sold
+end
+
+local function handleUpgrades()
+	local money = getAttribute("Money")
+	if Farm and Farm.plotOf and Farm.Prices then
+		local okPlot, plot = pcall(function() return Farm.plotOf(LocalPlayer.UserId) end)
+		if okPlot and plot then
+			local level = plot:GetAttribute("Level") or 1
+			local maxLevel = plot:GetAttribute("MaxLevel") or 1
+			local price = level < maxLevel and Farm.Prices[level + 1]
+			if price and money >= price then
+				pcall(function() Remotes.FarmUpgrade:FireServer() end)
+				task.wait(0.8)
+			end
+		end
+	end
+	local station = getStation()
+	if station and AfkStation and AfkStation.after then
+		local okNext, nextLevel = pcall(AfkStation.after, station:GetAttribute("Level") or 0)
+		if okNext and nextLevel and nextLevel.Price and getAttribute("Money") >= nextLevel.Price then
+			pcall(function() Remotes.AfkUpgrade:FireServer() end)
+			task.wait(0.8)
+		end
+	end
+end
+
+local function tapBoost(button)
+	if not CFG.autoBoost or not LocalPlayer:GetAttribute("AfkTraining") then return end
+	if type(firesignal) == "function" then
+		pcall(firesignal, button.Activated)
+	end
+end
+
+LocalPlayer:WaitForChild("PlayerGui")
+pcall(function()
+	LocalPlayer.PlayerGui.DescendantAdded:Connect(function(object)
+		if not object:IsA("TextButton") then return end
+		local holder = object.Parent
+		if object.Name == "Button" and holder and holder.Name == "Tap" then
+			task.delay(0.4 + math.random() * 0.8, function()
+				if not CFG.paused then tapBoost(object) end
+			end)
+		end
+	end)
+end)
+
+LocalPlayer.Idled:Connect(function()
+	if CFG.antiAfk then
+		pcall(function() VirtualUser:CaptureController() end)
+		pcall(function() VirtualUser:ClickButton2(Vector2.new(0, 0)) end)
+	end
+end)
+
+local function claimOnce()
+	if not CFG.claims then return end
+	if os.clock() >= state.nextOffline then
+		state.nextOffline = os.clock() + 60
+		pcall(function() Remotes.OfflineEarnings:FireServer("claim") end)
+	end
+	if os.clock() >= state.nextClaim then
+		state.nextClaim = os.clock() + 5
+		pcall(claimBounties)
+		pcall(claimIndexTrails)
+	end
+end
+
+local function loop()
+	if CFG.paused then
+		log("Paused")
+		return
+	end
+	if not getRoot() then
+		log("Waiting for character")
+		return
+	end
+	if handleGuns() then return end
+	if CFG.upgrades and os.clock() >= (state.nextUpgrade or 0) then
+		state.nextUpgrade = os.clock() + 2
+		pcall(handleUpgrades)
+	end
+	claimOnce()
+	if CFG.equipBest and os.clock() >= state.nextEquip then
+		state.nextEquip = os.clock() + CFG.equipEvery
+		pcall(function() Remotes.EggAction:FireServer("EquipBest") end)
+	end
+	if CFG.autoSell and os.clock() >= state.nextSell then
+		state.nextSell = os.clock() + CFG.sellEvery
+		task.spawn(function()
+			local sold = sellPets()
+			if sold > 0 then
+				state.status = "Sold " .. sold .. " animals"
+			end
+		end)
+	end
+	if CFG.snipe then
+		snipe()
+	elseif CFG.trainBetween then
+		log("Training")
+		train()
+	end
+end
+
+task.spawn(function()
+	pcall(function() Remotes.FreeChestClaim:FireServer() end)
+	pcall(function() Remotes.EggAction:FireServer("Sync") end)
+	while true do
+		local ok, err = pcall(loop)
+		if not ok then
+			log("step error: " .. tostring(err))
+		end
+		task.wait(0.15)
+	end
+end)
+
+if CFG.autoRejoin then
+	task.spawn(function()
+		while true do
+			task.wait(5)
+			if not Players.LocalPlayer then
+				pcall(function() TeleportService:Teleport(game.PlaceId) end)
+				break
+			end
+		end
+	end)
+end
+
+-- hud
+local gui = Instance.new("ScreenGui")
+gui.Name = "RangeKit"
+gui.ResetOnSpawn = false
+gui.IgnoreGuiInset = true
+pcall(function() gui.Parent = game:GetService("CoreGui") end)
+if gui.Parent == nil then gui.Parent = LocalPlayer:WaitForChild("PlayerGui") end
+
+local panel = Instance.new("Frame")
+panel.Size = UDim2.fromOffset(360, 112)
+panel.Position = UDim2.new(0, 14, 0, 14)
+panel.BackgroundColor3 = Color3.fromRGB(15, 17, 22)
+panel.BackgroundTransparency = 0.15
+panel.BorderSizePixel = 0
+panel.Parent = gui
+
+local corner = Instance.new("UICorner")
+corner.CornerRadius = UDim.new(0, 8)
+corner.Parent = panel
+
+local stroke = Instance.new("UIStroke")
+stroke.Color = Color3.fromRGB(52, 58, 70)
+stroke.Thickness = 1
+stroke.Parent = panel
+
+local label = Instance.new("TextLabel")
+label.Size = UDim2.new(1, -20, 1, -14)
+label.Position = UDim2.fromOffset(12, 7)
+label.BackgroundTransparency = 1
+label.Font = Enum.Font.Code
+label.TextSize = 13
+label.TextXAlignment = Enum.TextXAlignment.Left
+label.TextYAlignment = Enum.TextYAlignment.Top
+label.TextColor3 = Color3.fromRGB(232, 234, 240)
+label.Text = "range kit"
+label.Parent = panel
+
+local function refreshHud()
+	local perHour = math.floor(state.caught * 3600 / math.max(os.clock() - state.openedAt, 30))
+	local money = getAttribute("Money")
+	label.Text = string.format(
+		"RANGE KIT v1.0  |  %s\n%s\ncaught:%d (%d/h)  best:%s\nmoney:%s  next:%.1fs  RShift pause",
+		CFG.paused and "PAUSED" or "LIVE",
+		state.status,
+		state.caught,
+		perHour,
+		state.best,
+		tostring(money),
+		math.max(state.nextShot - os.clock(), 0)
+	)
+end
+
+task.spawn(function()
+	while true do
+		pcall(refreshHud)
+		task.wait(0.25)
+	end
+end)
+
+UserInputService.InputBegan:Connect(function(input, processed)
+	if processed then return end
+	if input.KeyCode == Enum.KeyCode.RightShift then
+		CFG.paused = not CFG.paused
+	elseif input.KeyCode == Enum.KeyCode.End then
+		gui:Destroy()
+		CFG.paused = true
+		if getgenv then
+			getgenv().RANGE_KIT_UNLOAD = true
+		end
+	end
+end)
+
+if getgenv then
+	getgenv().RANGE_KIT_UNLOAD = function()
+		CFG.paused = true
+		pcall(function() gui:Destroy() end)
+	end
+end
+
+print("range kit armed - snipe:" .. tostring(CFG.snipe) .. " train:" .. tostring(CFG.trainBetween))
