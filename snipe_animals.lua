@@ -1,6 +1,27 @@
--- snipe for animals :: range kit v1.0
+-- snipe for animals :: range kit v1.1
 -- one file. uses the game's own remotes and shared modules for exact values.
--- hotkeys: RightShift = pause / resume kit, End = unload.
+-- hotkeys: RightShift = pause / resume kit, End = full unload.
+-- every boot step prints to the executor console - a silent start is never a guess.
+
+print("[range kit] boot v1.1 - executor: " .. tostring(type(identifyexecutor) == "function" and identifyexecutor() or "unknown"))
+
+-- single instance: re-executing stops any previous run cleanly
+local RUN = {}
+local running = true
+if getgenv and type(getgenv().RANGE_KIT_CLEANUP) == "function" then
+	pcall(getgenv().RANGE_KIT_CLEANUP)
+end
+if getgenv then
+	getgenv().RANGE_KIT_RUN = RUN
+end
+
+local connections = {}
+local function track(conn)
+	if conn then
+		connections[#connections + 1] = conn
+	end
+	return conn
+end
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -13,11 +34,58 @@ local UserInputService = game:GetService("UserInputService")
 local StarterPlayer = game:GetService("StarterPlayer")
 
 local LocalPlayer = Players.LocalPlayer
-local Remotes = ReplicatedStorage:WaitForChild("Remotes", 15)
-local Shared = ReplicatedStorage:WaitForChild("Shared", 15)
-if not Remotes or not Shared or not Shared:FindFirstChild("Herd") then
+if not LocalPlayer then
+	warn("[range kit] STOPPED: no LocalPlayer - join Snipe For Animals first, then execute again")
 	return
 end
+
+local gui -- main hud, declared here so the main loop's unload can destroy it
+
+local bootGui = Instance.new("ScreenGui")
+bootGui.Name = "RangeKitBoot"
+bootGui.ResetOnSpawn = false
+bootGui.IgnoreGuiInset = true
+pcall(function() bootGui.Parent = game:GetService("CoreGui") end)
+if bootGui.Parent == nil then
+	pcall(function() bootGui.Parent = LocalPlayer:WaitForChild("PlayerGui") end)
+end
+
+local bootLabel = Instance.new("TextLabel")
+bootLabel.Size = UDim2.fromOffset(430, 26)
+bootLabel.Position = UDim2.fromOffset(14, 14)
+bootLabel.BackgroundColor3 = Color3.fromRGB(15, 17, 22)
+bootLabel.BackgroundTransparency = 0.15
+bootLabel.BorderSizePixel = 0
+bootLabel.Font = Enum.Font.Code
+bootLabel.TextSize = 13
+bootLabel.TextColor3 = Color3.fromRGB(232, 234, 240)
+bootLabel.TextXAlignment = Enum.TextXAlignment.Left
+bootLabel.Text = " range kit: waiting for game services..."
+bootLabel.Parent = bootGui
+
+local bootCorner = Instance.new("UICorner")
+bootCorner.CornerRadius = UDim.new(0, 6)
+bootCorner.Parent = bootLabel
+
+local bootStroke = Instance.new("UIStroke")
+bootStroke.Color = Color3.fromRGB(52, 58, 70)
+bootStroke.Thickness = 1
+bootStroke.Parent = bootLabel
+
+local Remotes = ReplicatedStorage:WaitForChild("Remotes", 120)
+local Shared = Remotes and ReplicatedStorage:WaitForChild("Shared", 30)
+if not Remotes or not Shared or not Shared:FindFirstChild("Herd") then
+	local okPlace, placeId = pcall(function() return game.PlaceId end)
+	bootLabel.Text = " range kit: this is not Snipe For Animals (placeId " .. tostring(placeId) .. ")"
+	warn("[range kit] STOPPED: game services not found. placeId=" .. tostring(placeId))
+	print("[range kit] join Snipe For Animals, wait for the map, then re-execute")
+	task.delay(12, function()
+		pcall(function() bootGui:Destroy() end)
+	end)
+	return
+end
+pcall(function() bootGui:Destroy() end)
+print("[range kit] game services found - arming")
 
 local function req(path)
 	local node = Shared
@@ -304,11 +372,11 @@ end
 
 local pendingShot = nil
 
-Remotes.HerdRefused.OnClientEvent:Connect(function(id, reason)
+track(Remotes.HerdRefused.OnClientEvent:Connect(function(id, reason)
 	if pendingShot and pendingShot.id == id then
 		pendingShot.result = reason
 	end
-end)
+end))
 
 local function onCatch(name, scale, mutation)
 	local info = state.animals[name]
@@ -324,7 +392,7 @@ local function onCatch(name, scale, mutation)
 	end
 end
 
-Remotes.HerdKill.OnClientEvent:Connect(function(id, userId, name, scale, mutation, mystery, _, dice, lucky, _, odds)
+track(Remotes.HerdKill.OnClientEvent:Connect(function(id, userId, name, scale, mutation, mystery, _, dice, lucky, _, odds)
 	local mine = userId == LocalPlayer.UserId
 	scale = tonumber(scale) or 1
 	mutation = type(mutation) == "string" and mutation or nil
@@ -342,7 +410,7 @@ Remotes.HerdKill.OnClientEvent:Connect(function(id, userId, name, scale, mutatio
 	if mine and state.animals[name] then
 		onCatch(name, scale, mutation)
 	end
-end)
+end))
 
 -- the game keeps a shot counter and a lucky toggle as upvalues of Client.Hunt.fire
 local gameHunt = nil
@@ -600,11 +668,11 @@ end
 
 local inventory = { Pets = {} }
 
-Remotes.EggState.OnClientEvent:Connect(function(snapshot)
+track(Remotes.EggState.OnClientEvent:Connect(function(snapshot)
 	if type(snapshot) == "table" and snapshot.Pets then
 		inventory = snapshot
 	end
-end)
+end))
 
 pcall(function() Remotes.EggAction:FireServer("Sync") end)
 
@@ -676,7 +744,7 @@ end
 
 LocalPlayer:WaitForChild("PlayerGui")
 pcall(function()
-	LocalPlayer.PlayerGui.DescendantAdded:Connect(function(object)
+	track(LocalPlayer.PlayerGui.DescendantAdded:Connect(function(object)
 		if not object:IsA("TextButton") then return end
 		local holder = object.Parent
 		if object.Name == "Button" and holder and holder.Name == "Tap" then
@@ -684,15 +752,15 @@ pcall(function()
 				if not CFG.paused then tapBoost(object) end
 			end)
 		end
-	end)
+	end))
 end)
 
-LocalPlayer.Idled:Connect(function()
+track(LocalPlayer.Idled:Connect(function()
 	if CFG.antiAfk then
 		pcall(function() VirtualUser:CaptureController() end)
 		pcall(function() VirtualUser:ClickButton2(Vector2.new(0, 0)) end)
 	end
-end)
+end))
 
 local function claimOnce()
 	if not CFG.claims then return end
@@ -746,18 +814,23 @@ end
 task.spawn(function()
 	pcall(function() Remotes.FreeChestClaim:FireServer() end)
 	pcall(function() Remotes.EggAction:FireServer("Sync") end)
-	while true do
+	while running and (not getgenv or getgenv().RANGE_KIT_RUN == RUN) do
 		local ok, err = pcall(loop)
 		if not ok then
 			log("step error: " .. tostring(err))
 		end
 		task.wait(0.15)
 	end
+	for _, conn in ipairs(connections) do
+		pcall(function() conn:Disconnect() end)
+	end
+	pcall(function() gui:Destroy() end)
+	print("[range kit] unloaded - loop stopped")
 end)
 
 if CFG.autoRejoin then
 	task.spawn(function()
-		while true do
+		while running and (not getgenv or getgenv().RANGE_KIT_RUN == RUN) do
 			task.wait(5)
 			if not Players.LocalPlayer then
 				pcall(function() TeleportService:Teleport(game.PlaceId) end)
@@ -768,7 +841,7 @@ if CFG.autoRejoin then
 end
 
 -- hud
-local gui = Instance.new("ScreenGui")
+gui = Instance.new("ScreenGui")
 gui.Name = "RangeKit"
 gui.ResetOnSpawn = false
 gui.IgnoreGuiInset = true
@@ -808,7 +881,7 @@ local function refreshHud()
 	local perHour = math.floor(state.caught * 3600 / math.max(os.clock() - state.openedAt, 30))
 	local money = getAttribute("Money")
 	label.Text = string.format(
-		"RANGE KIT v1.0  |  %s\n%s\ncaught:%d (%d/h)  best:%s\nmoney:%s  next:%.1fs  RShift pause",
+		"RANGE KIT v1.1  |  %s\n%s\ncaught:%d (%d/h)  best:%s\nmoney:%s  next:%.1fs  RShift pause",
 		CFG.paused and "PAUSED" or "LIVE",
 		state.status,
 		state.caught,
@@ -820,29 +893,33 @@ local function refreshHud()
 end
 
 task.spawn(function()
-	while true do
+	while running and (not getgenv or getgenv().RANGE_KIT_RUN == RUN) do
 		pcall(refreshHud)
 		task.wait(0.25)
 	end
 end)
 
-UserInputService.InputBegan:Connect(function(input, processed)
+track(UserInputService.InputBegan:Connect(function(input, processed)
 	if processed then return end
 	if input.KeyCode == Enum.KeyCode.RightShift then
 		CFG.paused = not CFG.paused
 	elseif input.KeyCode == Enum.KeyCode.End then
-		gui:Destroy()
-		CFG.paused = true
+		running = false
 		if getgenv then
-			getgenv().RANGE_KIT_UNLOAD = true
+			getgenv().RANGE_KIT_RUN = nil
 		end
+		pcall(function() gui:Destroy() end)
+		pcall(function() bootGui:Destroy() end)
+		print("[range kit] unload requested - stopping")
 	end
-end)
+end))
 
 if getgenv then
-	getgenv().RANGE_KIT_UNLOAD = function()
-		CFG.paused = true
-		pcall(function() gui:Destroy() end)
+	getgenv().RANGE_KIT_CLEANUP = function()
+		running = false
+		if getgenv then
+			getgenv().RANGE_KIT_RUN = nil
+		end
 	end
 end
 
